@@ -3,19 +3,23 @@
 use super::{
     OmittedTurns,
     bundle::{
-        Conversation, History, MAX_BUNDLE_SESSIONS, MAX_BUNDLE_TURNS, Nested, Published, Turn,
-        encode,
+        Conversation, History, MAX_BUNDLE_SESSIONS, MAX_BUNDLE_TURNS, Nested, ProseDecision,
+        Published, PublishedProse, Turn, encode,
     },
     counted,
     export::Redaction,
 };
-use crate::{commit::Cx, ops::receipt::event_time, scope, store_error::store_error};
-use se_store::{
-    EventBody, EventKind, HistoryDirection, HistoryQuery, SessionHarness, Snapshot, StoredEvent,
-    StoredText, TranscriptFilter, published_turn::PublishedTurn,
+use crate::{
+    commit::Cx,
+    ops::{publish_turn, receipt::event_time},
+    scope,
+    store_error::store_error,
 };
-use se_types::{AgentId, Result, SessionId};
-use serde_json::{Map, Value};
+use se_store::{
+    EventBody, EventKind, HistoryDirection, HistoryQuery, Role, SessionHarness, Snapshot,
+    StoredEvent, StoredText, TranscriptFilter, published_turn::PublishedTurn,
+};
+use se_types::{AgentId, EventId, Result, SessionId};
 use std::time::Duration;
 
 /// Largest single turn a bundle holds, so one paste cannot displace a whole
@@ -67,6 +71,132 @@ impl Gathered {
 enum Next {
     Continue,
     Full,
+}
+
+/// What became of one turn.
+enum Taken {
+    Kept,
+    /// Counted as omitted; an older one may still fit.
+    Left,
+    Full,
+}
+
+/// A stored turn, captured by StateEngine or published by its harness.
+enum Recorded {
+    Captured {
+        agent: AgentId,
+        session: SessionId,
+        role: Role,
+        text: StoredText,
+    },
+    Published {
+        turn: Box<PublishedTurn>,
+        body: Option<StoredText>,
+    },
+}
+impl Recorded {
+    fn agent(&self) -> &AgentId {
+        match self {
+            Self::Captured { agent, .. } => agent,
+            Self::Published { turn, .. } => &turn.agent,
+        }
+    }
+}
+
+/// The turn an event records; `None` for every other kind.
+fn recorded(body: EventBody<StoredText>) -> Option<Recorded> {
+    use EventBody::*;
+    match body {
+        SessionTurn {
+            agent,
+            session,
+            role,
+            text,
+            ..
+        } => Some(Recorded::Captured {
+            agent,
+            session,
+            role,
+            text,
+        }),
+        SessionTurnPublished { turn, body } => Some(Recorded::Published {
+            turn: Box::new(turn),
+            body,
+        }),
+        SessionPrepared { .. }
+        | SessionActivated { .. }
+        | SessionEnded { .. }
+        | SessionRevoked { .. }
+        | RemoteSecurity { .. }
+        | RemoteMessageAttributed { .. }
+        | RemoteLaunchAttributed { .. }
+        | RemoteDelegateAttributed { .. }
+        | RemoteMailboxRecorded { .. }
+        | ProjectCaptainChanged { .. }
+        | CoordinationHomeCreated { .. }
+        | ChiefDesignated { .. }
+        | ProjectAttached { .. }
+        | ProjectAttachmentRevoked { .. }
+        | ChiefDirectiveRouted { .. }
+        | AssignmentOpened { .. }
+        | AssignmentTransitioned { .. }
+        | CaptainMessageRouted { .. }
+        | ProjectRegistered { .. }
+        | ProjectUpdated { .. }
+        | ProjectMoved { .. }
+        | ProjectRemoved { .. }
+        | PrincipalRegistered { .. }
+        | PrincipalRenamed { .. }
+        | PrincipalRoleUpdated { .. }
+        | AgentRetired { .. }
+        | AgentMoved { .. }
+        | AliasImported { .. }
+        | ProfileSaved { .. }
+        | GrantRecorded { .. }
+        | CredentialIssued { .. }
+        | CredentialActivated { .. }
+        | CredentialRevoked { .. }
+        | CredentialRotated { .. }
+        | MessageSent { .. }
+        | WorkMessageSent { .. }
+        | MessageDelivered { .. }
+        | MessageRead { .. }
+        | MessageDismissed { .. }
+        | MessageSuperseded { .. }
+        | DecisionProposed { .. }
+        | DecisionRatified { .. }
+        | DecisionRejected { .. }
+        | DecisionRetracted { .. }
+        | DecisionSuperseded { .. }
+        | CaptureSource { .. }
+        | CaptureProgress { .. }
+        | CaptureFailed { .. }
+        | CaptureVerified { .. }
+        | CaptureSuppressed { .. }
+        | ProcessRegistered { .. }
+        | ProcessTransition { .. }
+        | WorkingStateSet { .. }
+        | CursorRecorded { .. }
+        | CursorAcknowledged { .. }
+        | EffectRequested { .. }
+        | EffectOffered { .. }
+        | EffectSettled { .. }
+        | IntegrationRecorded { .. }
+        | ChannelRecorded { .. }
+        | RuntimeOwnerEstablished { .. }
+        | RuntimeHandoverRecorded { .. }
+        | BackupRecorded { .. }
+        | ImportStarted { .. }
+        | ImportProgress { .. }
+        | ImportFinished { .. }
+        | ImportUnreadable { .. }
+        | LegacyRetained { .. }
+        | TurnErased { .. }
+        | MessageErased { .. }
+        | ErasureRequested { .. }
+        | ErasureCompleted { .. }
+        | RecoveryRecorded { .. } => None,
+    }
 }
 
 struct Known {
@@ -124,21 +254,44 @@ impl Gatherer<'_> {
         Ok(())
     }
 
+    /// Adds a turn, or leaves everything as it was before it: a conversation
+    /// taken in for a turn that then does not fit goes out again with it, and
+    /// only texts of turns in the bundle count as redacted.
     fn take<R: Snapshot>(&mut self, event: StoredEvent, cx: &mut Cx<'_, R>) -> Result<Next> {
+        let sessions = self.sessions.len();
+        let (room, unlinked, redaction) = (self.room, self.unlinked, *self.redaction);
+        let taken = self.try_take(event, cx)?;
+        let next = match taken {
+            Taken::Kept => return Ok(Next::Continue),
+            Taken::Left => Next::Continue,
+            Taken::Full => Next::Full,
+        };
+        self.sessions.truncate(sessions);
+        (self.room, self.unlinked) = (room, unlinked);
+        *self.redaction = redaction;
+        Ok(next)
+    }
+
+    fn try_take<R: Snapshot>(&mut self, event: StoredEvent, cx: &mut Cx<'_, R>) -> Result<Taken> {
         // When it was said, as history shows it; not when it was captured.
         let at_us = event.header.occurred_at_us;
-        let (session, parent, mut turn) = match event.body {
-            EventBody::SessionTurn {
-                agent,
+        let recorded = recorded(event.body).ok_or_else(|| {
+            scope::unreadable(
+                "agent export history",
+                "the turn read returned another kind",
+            )
+        })?;
+        self.own(recorded.agent())?;
+        let (session, parent, mut turn) = match recorded {
+            Recorded::Captured {
                 session,
                 role,
                 text,
                 ..
             } => {
-                self.own(&agent)?;
                 let StoredText::Present(text) = text else {
                     self.omitted.erased += 1;
-                    return Ok(Next::Continue);
+                    return Ok(Taken::Left);
                 };
                 let turn = Turn {
                     session: WIDEST_PLACE,
@@ -149,41 +302,39 @@ impl Gatherer<'_> {
                 };
                 (session, None, turn)
             }
-            EventBody::SessionTurnPublished { turn, body } => {
-                self.own(&turn.agent)?;
+            Recorded::Published { turn, body } => {
                 let prose = match body {
                     Some(StoredText::Present(text)) => Some(prose(&text)?),
                     Some(StoredText::Erased { .. }) => {
                         self.omitted.erased += 1;
-                        return Ok(Next::Continue);
+                        return Ok(Taken::Left);
                     }
                     None => None,
                 };
-                let (session, parent) = (
-                    turn.session.clone(),
-                    turn.nesting
-                        .as_ref()
-                        .map(|nesting| nesting.parent_session.clone()),
-                );
-                (session, parent, self.published(turn, prose, at_us)?)
-            }
-            _ => {
-                return Err(scope::unreadable(
-                    "agent export history",
-                    "the turn read returned another kind",
-                ));
+                let session = turn.session.clone();
+                let parent = turn
+                    .nesting
+                    .as_ref()
+                    .map(|nesting| nesting.parent_session.clone());
+                match self.published(*turn, prose, &event.header.event, at_us)? {
+                    Some(turn) => (session, parent, turn),
+                    None => {
+                        self.omitted.oversized += 1;
+                        return Ok(Taken::Left);
+                    }
+                }
             }
         };
         let size = size(&turn)?;
         if size > MAX_TURN_BYTES {
             self.omitted.oversized += 1;
-            return Ok(Next::Continue);
+            return Ok(Taken::Left);
         }
         if self.turns.len() == MAX_BUNDLE_TURNS || size > self.room {
-            return Ok(Next::Full);
+            return Ok(Taken::Full);
         }
         let Some(place) = self.conversation(&session, cx)? else {
-            return Ok(Next::Full);
+            return Ok(Taken::Full);
         };
         turn.session = place;
         if let Some(published) = turn.published.as_mut()
@@ -198,13 +349,13 @@ impl Gatherer<'_> {
                 }
             }
         }
-        // The conversation may have taken the room this turn needed.
+        // The conversations may have taken the room this turn needed.
         if size > self.room {
-            return Ok(Next::Full);
+            return Ok(Taken::Full);
         }
         self.room -= size;
         self.turns.push(turn);
-        Ok(Next::Continue)
+        Ok(Taken::Kept)
     }
 
     fn own(&self, agent: &AgentId) -> Result<()> {
@@ -217,34 +368,61 @@ impl Gatherer<'_> {
         ))
     }
 
+    /// A published turn as the bundle holds it; `None` when its decision and
+    /// paths no longer fit what an import accepts.
     fn published(
         &mut self,
         turn: PublishedTurn,
-        prose: Option<Map<String, Value>>,
+        prose: Option<PublishedProse>,
+        event: &EventId,
         at_us: i64,
-    ) -> Result<Turn> {
+    ) -> Result<Option<Turn>> {
+        use publish_turn::{
+            MAX_CONVERSATION_BYTES, MAX_HARNESS_BYTES, MAX_MODEL_BYTES, MAX_MODEL_PROVIDER_BYTES,
+            MAX_NESTED_AGENT_BYTES,
+        };
         let before = self.redaction.changed;
-        let prose = prose
-            .map(|prose| {
-                prose
-                    .into_iter()
-                    .map(|(name, value)| Ok((name, self.cleaned(value)?)))
-                    .collect::<Result<Map<_, _>>>()
-            })
-            .transpose()?;
+        let text = match prose.as_ref().and_then(|prose| prose.text.clone()) {
+            Some(text) => Some(self.redaction.clean(text)?),
+            None => None,
+        };
         // A digest of the original text would no longer describe this one.
         let intact = self.redaction.changed == before;
-        Ok(Turn {
+        let prose = prose.map(|prose| self.metadata(prose, text)).transpose()?;
+        if prose.as_ref().is_some_and(|prose| !fits(prose)) {
+            return Ok(None);
+        }
+        let redaction = &mut *self.redaction;
+        let before = redaction.changed;
+        let vendor_turn = redaction.clean(turn.vendor_turn)?;
+        let vendor_turn = if redaction.changed == before {
+            vendor_turn
+        } else {
+            // One conversation cannot hold two turns with the same ID.
+            format!("[redacted] {event}")
+        };
+        let nested = turn
+            .nesting
+            .map(|nesting| {
+                Ok::<_, se_types::SeError>(Nested {
+                    parent: WIDEST_PLACE,
+                    agent: redaction.clean_within(nesting.nested_agent, MAX_NESTED_AGENT_BYTES)?,
+                    depth: nesting.depth,
+                })
+            })
+            .transpose()?;
+        Ok(Some(Turn {
             session: WIDEST_PLACE,
             at_us,
             role: turn.role.as_str().into(),
             text: None,
             published: Some(Box::new(Published {
-                conversation: turn.conversation,
-                harness: turn.harness,
-                model_provider: turn.model_provider,
-                model: turn.model,
-                turn: turn.vendor_turn,
+                conversation: redaction.clean_within(turn.conversation, MAX_CONVERSATION_BYTES)?,
+                harness: redaction.clean_within(turn.harness, MAX_HARNESS_BYTES)?,
+                model_provider: redaction
+                    .clean_within(turn.model_provider, MAX_MODEL_PROVIDER_BYTES)?,
+                model: redaction.clean_within(turn.model, MAX_MODEL_BYTES)?,
+                turn: vendor_turn,
                 occurred_at_us: turn.occurred_at_us,
                 prose,
                 omitted_bytes: turn.body_omitted_bytes,
@@ -254,31 +432,34 @@ impl Gatherer<'_> {
                     .map(|digest| se_types::hex_lower(&digest)),
                 usage: turn.usage,
                 diff: turn.diff,
-                nested: turn.nesting.map(|nesting| Nested {
-                    parent: WIDEST_PLACE,
-                    agent: nesting.nested_agent,
-                    depth: nesting.depth,
-                }),
+                nested,
             })),
-        })
+        }))
     }
 
-    fn cleaned(&mut self, value: Value) -> Result<Value> {
-        Ok(match value {
-            Value::String(text) => Value::String(self.redaction.clean(text)?),
-            Value::Array(items) => Value::Array(
-                items
-                    .into_iter()
-                    .map(|item| self.cleaned(item))
-                    .collect::<Result<_>>()?,
-            ),
-            Value::Object(fields) => Value::Object(
-                fields
-                    .into_iter()
-                    .map(|(name, item)| Ok((name, self.cleaned(item)?)))
-                    .collect::<Result<_>>()?,
-            ),
-            value @ (Value::Null | Value::Bool(_) | Value::Number(_)) => value,
+    /// The decision and paths beside an already cleaned `text`.
+    fn metadata(&mut self, prose: PublishedProse, text: Option<String>) -> Result<PublishedProse> {
+        use publish_turn::{MAX_PATH_BYTES, MAX_RATIONALE_BYTES, MAX_SCOPE_BYTES, MAX_TITLE_BYTES};
+        let redaction = &mut *self.redaction;
+        let decision = prose
+            .decision
+            .map(|decision| {
+                Ok::<_, se_types::SeError>(ProseDecision {
+                    title: redaction.clean_within(decision.title, MAX_TITLE_BYTES)?,
+                    rationale: redaction.clean_within(decision.rationale, MAX_RATIONALE_BYTES)?,
+                    scope: redaction.clean_within(decision.scope, MAX_SCOPE_BYTES)?,
+                })
+            })
+            .transpose()?;
+        let paths = prose
+            .paths
+            .into_iter()
+            .map(|path| redaction.clean_within(path, MAX_PATH_BYTES))
+            .collect::<Result<_>>()?;
+        Ok(PublishedProse {
+            decision,
+            paths,
+            text,
         })
     }
 
@@ -316,7 +497,13 @@ impl Gatherer<'_> {
         self.sessions.iter().position(|known| known.id == *id)
     }
 
-    fn admit(&mut self, known: Known) -> Result<Option<usize>> {
+    fn admit(&mut self, mut known: Known) -> Result<Option<usize>> {
+        if let Some(harness) = known.record.harness.take() {
+            // What a redacted harness name leaves is not a harness name.
+            let before = self.redaction.changed;
+            let harness = self.redaction.clean(harness)?;
+            known.record.harness = (self.redaction.changed == before).then_some(harness);
+        }
         let size = size(&known.record)?;
         if self.sessions.len() == MAX_BUNDLE_SESSIONS || size > self.room {
             return Ok(None);
@@ -358,8 +545,13 @@ impl Gatherer<'_> {
         omitted.older = total.saturating_sub(read);
         let mut warnings = Vec::new();
         if omitted.total() > 0 {
+            let left = if omitted.older + omitted.oversized > 0 {
+                " The older and the too large ones stay readable in this home."
+            } else {
+                ""
+            };
             warnings.push(format!(
-                "{} not in this bundle: {} older than what fits, {} too large, {} erased, {} unreadable. They stay readable in this home.",
+                "{} not in this bundle: {} older than what fits, {} too large, {} erased, {} unreadable.{left}",
                 counted(omitted.total(), "turn is", "turns are"),
                 omitted.older,
                 omitted.oversized,
@@ -390,9 +582,21 @@ fn size(entry: &impl serde::Serialize) -> Result<usize> {
     encode(entry).map(|bytes| bytes.len())
 }
 
-fn prose(text: &str) -> Result<Map<String, Value>> {
+fn prose(text: &str) -> Result<PublishedProse> {
     serde_json::from_str(text)
-        .map_err(|_| scope::unreadable("published turn", "its stored text is not one JSON object"))
+        .map_err(|_| scope::unreadable("published turn", "its stored text is not one prose object"))
+}
+
+/// Whether an import could store this prose again.
+fn fits(prose: &PublishedProse) -> bool {
+    let decision = prose.decision.clone().map(Into::into);
+    publish_turn::Prose {
+        decision: decision.as_ref(),
+        paths: &prose.paths,
+        text: prose.text.as_deref(),
+    }
+    .document()
+    .is_ok()
 }
 
 /// What a bundle says about conversation `id`; `None` when it is not `agent`'s.

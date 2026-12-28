@@ -129,7 +129,7 @@
     "crates/se-grapt-service/src": 22,
     "crates/se-host/src": 21,
     "crates/se-store/src/contract": 19,
-    "crates/se-core/src": 19,
+    "crates/se-core/src": 20,
     "crates/se-history-import/src": 18,
     "crates/se-types/src": 18,
     "crates/se-atlas-host/src/service": 26,

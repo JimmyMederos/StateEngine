@@ -2,7 +2,7 @@
 //! and labels in them may come from a bundle someone else wrote.
 use se_core::ops::{
     AgentExportOutput, AgentImportOutput, AgentMoveOutput,
-    agent_transfer::{ImportOutcome, OmittedTurns, bundle},
+    agent_transfer::{ImportOutcome, OmittedTurns, argument, bundle},
 };
 use se_types::terminal;
 use std::io::{self, Write};
@@ -101,6 +101,13 @@ pub(super) fn imported(value: &AgentImportOutput, out: &mut impl Write) -> io::R
     }
     if let Some(role) = &agent.role {
         writeln!(out, "Role: {}", terminal::line(role))?;
+    }
+    if value.external {
+        writeln!(
+            out,
+            "External seat: connect your own client with `se mcp --stdio --as {}`.",
+            argument(&agent.name)
+        )?;
     }
     carried(value.sessions, value.turns, value.working_note, out)?;
     omitted(&value.omitted, out)?;

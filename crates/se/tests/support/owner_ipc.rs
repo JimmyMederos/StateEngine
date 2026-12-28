@@ -18,7 +18,6 @@ use serde_json::{Value, json};
 use std::{
     fs,
     num::NonZeroU32,
-    os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Command,
     sync::{Arc, atomic::AtomicBool},
@@ -29,8 +28,23 @@ pub(crate) struct TempRoot(PathBuf);
 impl TempRoot {
     pub(crate) fn new(label: &str) -> Result<Self, Box<dyn std::error::Error>> {
         let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-        let path = std::env::temp_dir().join(format!("se-{label}-{}-{nonce}", std::process::id()));
-        fs::DirBuilder::new().mode(0o700).create(&path)?;
+        // Short and free of links, so a runtime's socket path below it fits.
+        let parent = if cfg!(target_os = "macos") {
+            PathBuf::from("/private/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let path = parent.join(format!("se-{label}-{}-{nonce}", std::process::id()));
+        #[cfg(windows)]
+        se_proc::initialize_file_creation_owner()?;
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), 0o700).create(&path)?;
+        #[cfg(windows)]
+        fs::create_dir(&path)?;
+        // Cargo hard-links its binary; on Windows a runtime needs a
+        // single-link image, as an installed archive provides.
+        #[cfg(windows)]
+        fs::copy(env!("CARGO_BIN_EXE_se"), path.join("se.exe"))?;
         Ok(Self(path))
     }
     pub(crate) fn path(&self) -> &Path {
@@ -39,11 +53,20 @@ impl TempRoot {
 }
 impl Drop for TempRoot {
     fn drop(&mut self) {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_se"));
+        let mut cmd = Command::new(image(&self.0));
         cmd.args(["--home", &self.0.join("home").display().to_string(), "down"]);
         provider_home::isolate(&mut cmd, &self.0);
         let _ = cmd.output();
         let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The program this fixture's commands run.
+pub(crate) fn image(root: &Path) -> PathBuf {
+    if cfg!(windows) {
+        root.join("se.exe")
+    } else {
+        env!("CARGO_BIN_EXE_se").into()
     }
 }
 
@@ -70,7 +93,7 @@ pub(crate) fn run_se_with_path(
     extra_bin: Option<&Path>,
     args: &[&str],
 ) -> Result<(bool, String, String), Box<dyn std::error::Error>> {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_se"));
+    let mut cmd = Command::new(image(root));
     cmd.current_dir(cwd).arg("--home").arg(home).args(args);
     isolate(&mut cmd, root);
     if let Some(dir) = extra_bin {
@@ -157,7 +180,8 @@ for raw in sys.stdin:
         commands = probes.to_string(),
     );
     fs::write(&script, body)?;
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+    #[cfg(unix)]
+    fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
     Ok(script)
 }
 

@@ -13,7 +13,7 @@ mod notification;
 mod revision;
 mod work_message;
 pub(crate) use revision::{expected, revision_for};
-mod moved;
+pub(crate) mod moved;
 mod principal;
 pub(crate) use principal::validate_role;
 pub(crate) mod process;

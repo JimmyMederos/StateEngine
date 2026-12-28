@@ -3,6 +3,7 @@
 //! or none. That needs more room than an ordinary batch and two event kinds
 //! ordinary history import never writes; everything else stays as strict.
 use super::*;
+use se_types::{AgentId, SessionId};
 
 /// The operation whose request marks a batch as an agent transfer.
 pub const AGENT_IMPORT_OPERATION: &str = "agent.import";
@@ -21,7 +22,8 @@ pub(crate) fn is_transfer(batch: &AtomicBatch) -> bool {
 }
 
 /// The batch registers one new saved agent and otherwise writes only that
-/// agent's settings, grant, note and already ended conversations.
+/// agent's settings, grant, note and conversations. Each conversation ends
+/// within it and names no provider conversation a launch could reopen.
 pub(crate) fn validate(batch: &AtomicBatch) -> StoreResult<()> {
     let refuse = || {
         invalid(
@@ -45,43 +47,139 @@ pub(crate) fn validate(batch: &AtomicBatch) -> StoreResult<()> {
         return Err(refuse());
     }
     let mut sessions = std::collections::HashSet::new();
+    let mut open = std::collections::HashSet::new();
     let mut sources = std::collections::HashSet::new();
     let mut profiles = 0;
     for body in events {
-        use EventBody::*;
-        let own = match body {
-            ProfileSaved { agent: of, .. } => {
+        let own = match part(body) {
+            Part::Profile(of) => {
                 profiles += 1;
                 of == agent
             }
-            GrantRecorded {
-                principal: of,
-                key: GrantKey::AgentCanCreate(granted),
-                ..
-            } => of == principal && granted == agent,
-            WorkingStateSet { agent: of, .. } => of == agent,
-            SessionPrepared {
-                session, agent: of, ..
-            } => of == agent && sessions.insert(session),
-            SessionEnded { session, .. } => sessions.contains(session),
-            CaptureSource {
-                source, session, ..
-            } => sessions.contains(session) && sources.insert(source.as_bytes()),
-            SessionTurn {
-                agent: of, session, ..
-            } => of == agent && sessions.contains(session),
-            SessionTurnPublished { turn, .. } => {
-                turn.agent == *agent && sessions.contains(&turn.session)
+            Part::CanCreate(of, granted) => of == principal && granted == agent,
+            Part::Note(of) => of == agent,
+            Part::Prepared(of, session, native_ref) => {
+                open.insert(session);
+                of == agent && native_ref.is_empty() && sessions.insert(session)
             }
-            CaptureProgress { source, .. } => sources.contains(source.as_bytes()),
-            _ => false,
+            Part::Ended(session) => open.remove(session),
+            Part::Source(source, session) => sessions.contains(session) && sources.insert(source),
+            Part::Turn(of, session) => of == agent && sessions.contains(session),
+            Part::Progress(source) => sources.contains(source),
+            Part::Foreign => false,
         };
         if !own {
             return Err(refuse());
         }
     }
-    if profiles != 1 {
+    if profiles != 1 || !open.is_empty() {
         return Err(refuse());
     }
     Ok(())
+}
+
+/// What an event contributes to one imported agent, and whom it names.
+enum Part<'a> {
+    Profile(&'a AgentId),
+    CanCreate(&'a Actor, &'a AgentId),
+    Note(&'a AgentId),
+    Prepared(&'a AgentId, &'a SessionId, &'a str),
+    Ended(&'a SessionId),
+    Source(&'a [u8; 16], &'a SessionId),
+    Turn(&'a AgentId, &'a SessionId),
+    Progress(&'a [u8; 16]),
+    /// Nothing an agent import may write.
+    Foreign,
+}
+
+fn part(body: &EventBody<InputText>) -> Part<'_> {
+    use EventBody::*;
+    match body {
+        ProfileSaved { agent, .. } => Part::Profile(agent),
+        GrantRecorded {
+            principal,
+            key: GrantKey::AgentCanCreate(granted),
+            ..
+        } => Part::CanCreate(principal, granted),
+        WorkingStateSet { agent, .. } => Part::Note(agent),
+        SessionPrepared {
+            session,
+            agent,
+            native_ref,
+            ..
+        } => Part::Prepared(agent, session, native_ref),
+        SessionEnded { session, .. } => Part::Ended(session),
+        CaptureSource {
+            source, session, ..
+        } => Part::Source(source.as_bytes(), session),
+        SessionTurn { agent, session, .. } => Part::Turn(agent, session),
+        SessionTurnPublished { turn, .. } => Part::Turn(&turn.agent, &turn.session),
+        CaptureProgress { source, .. } => Part::Progress(source.as_bytes()),
+        SessionActivated { .. }
+        | SessionRevoked { .. }
+        | RemoteSecurity { .. }
+        | RemoteMessageAttributed { .. }
+        | RemoteLaunchAttributed { .. }
+        | RemoteDelegateAttributed { .. }
+        | RemoteMailboxRecorded { .. }
+        | ProjectCaptainChanged { .. }
+        | CoordinationHomeCreated { .. }
+        | ChiefDesignated { .. }
+        | ProjectAttached { .. }
+        | ProjectAttachmentRevoked { .. }
+        | ChiefDirectiveRouted { .. }
+        | AssignmentOpened { .. }
+        | AssignmentTransitioned { .. }
+        | CaptainMessageRouted { .. }
+        | ProjectRegistered { .. }
+        | ProjectUpdated { .. }
+        | ProjectMoved { .. }
+        | ProjectRemoved { .. }
+        | PrincipalRegistered { .. }
+        | PrincipalRenamed { .. }
+        | PrincipalRoleUpdated { .. }
+        | AgentRetired { .. }
+        | AgentMoved { .. }
+        | AliasImported { .. }
+        | CredentialIssued { .. }
+        | CredentialActivated { .. }
+        | CredentialRevoked { .. }
+        | CredentialRotated { .. }
+        | MessageSent { .. }
+        | WorkMessageSent { .. }
+        | MessageDelivered { .. }
+        | MessageRead { .. }
+        | MessageDismissed { .. }
+        | MessageSuperseded { .. }
+        | DecisionProposed { .. }
+        | DecisionRatified { .. }
+        | DecisionRejected { .. }
+        | DecisionRetracted { .. }
+        | DecisionSuperseded { .. }
+        | CaptureFailed { .. }
+        | CaptureVerified { .. }
+        | CaptureSuppressed { .. }
+        | ProcessRegistered { .. }
+        | ProcessTransition { .. }
+        | CursorRecorded { .. }
+        | CursorAcknowledged { .. }
+        | EffectRequested { .. }
+        | EffectOffered { .. }
+        | EffectSettled { .. }
+        | IntegrationRecorded { .. }
+        | ChannelRecorded { .. }
+        | RuntimeOwnerEstablished { .. }
+        | RuntimeHandoverRecorded { .. }
+        | BackupRecorded { .. }
+        | ImportStarted { .. }
+        | ImportProgress { .. }
+        | ImportFinished { .. }
+        | ImportUnreadable { .. }
+        | LegacyRetained { .. }
+        | TurnErased { .. }
+        | MessageErased { .. }
+        | ErasureRequested { .. }
+        | ErasureCompleted { .. }
+        | RecoveryRecorded { .. } => Part::Foreign,
+    }
 }

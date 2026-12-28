@@ -1,6 +1,7 @@
 //! A private data home with one project, driven only through `se`.
 use crate::owner_ipc::*;
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 use std::{
     fs,
     io::Write as _,
@@ -12,6 +13,9 @@ pub(crate) type Fallible<T> = Result<T, Box<dyn std::error::Error>>;
 pub(crate) type Check = Fallible<()>;
 
 pub(crate) struct Home {
+    /// Declared first: it ends before the folder it runs in goes.
+    #[cfg(windows)]
+    host: std::cell::RefCell<Option<crate::foreground_host::ForegroundHost>>,
     pub(crate) root: TempRoot,
     pub(crate) home: PathBuf,
     pub(crate) repo: PathBuf,
@@ -28,11 +32,43 @@ impl Home {
         let init = ["init", "--provider", "claude", "--no-provider-mcp"];
         let project = run_se_json(root.path(), &home, &repo, None, &init)?;
         Ok(Self {
+            #[cfg(windows)]
+            host: Default::default(),
             root,
             home,
             repo,
             project: text(&project["project"]["id"]),
         })
+    }
+
+    /// Start this home's runtime.
+    pub(crate) fn up(&self) -> Check {
+        // Hosted Windows runners forbid job breakaway, so there the test owns
+        // a foreground host instead of a detached one.
+        #[cfg(windows)]
+        {
+            let mut command = Command::new(image(self.root.path()));
+            command
+                .current_dir(&self.repo)
+                .args(["--json", "--home"])
+                .arg(&self.home);
+            isolate(&mut command, self.root.path());
+            let host = crate::foreground_host::ForegroundHost::start(command, &self.home)?;
+            assert_eq!(host.ready()["state"], "running");
+            *self.host.borrow_mut() = Some(host);
+        }
+        #[cfg(not(windows))]
+        self.json(&["up"])?;
+        Ok(())
+    }
+
+    pub(crate) fn down(&self) -> Check {
+        self.json(&["down"])?;
+        #[cfg(windows)]
+        if let Some(host) = self.host.take() {
+            host.wait()?;
+        }
+        Ok(())
     }
 
     pub(crate) fn json(&self, args: &[&str]) -> Fallible<Value> {
@@ -82,7 +118,7 @@ impl Home {
 
     /// The same as `json`, with `input` on standard input.
     pub(crate) fn json_from(&self, input: &[u8], args: &[&str]) -> Fallible<Value> {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_se"));
+        let mut command = Command::new(image(self.root.path()));
         command
             .current_dir(&self.repo)
             .arg("--home")
@@ -111,7 +147,17 @@ impl Home {
     pub(crate) fn add_harness(&self, name: &str) -> Check {
         let stub = write_acp_stub(self.root.path(), name, &json!([]), None)?;
         let stub = stub.display().to_string();
-        self.json(&["harness", "add", name, "--command", &stub])?;
+        if cfg!(windows) {
+            // A script is no Windows program; its interpreter is.
+            let asked = Command::new("python")
+                .args(["-c", "import sys; print(sys.executable)"])
+                .output()?;
+            let python = String::from_utf8(asked.stdout)?;
+            let script = format!("--arg={stub}");
+            self.json(&["harness", "add", name, "--command", python.trim(), &script])?;
+        } else {
+            self.json(&["harness", "add", name, "--command", &stub])?;
+        }
         Ok(())
     }
 
@@ -197,6 +243,14 @@ pub(crate) fn bundle(name: &str) -> Value {
             "name": name, "provider": "claude", "profile": "default",
             "permission": "workspace-write",
         },
+    })
+}
+
+/// The text of a published turn with its true digest, said at `second`.
+pub(crate) fn published(text: &str, second: i64) -> Value {
+    json!({
+        "occurred_at_us": 1_795_000_000_000_000_i64 + second * 1_000_000, "body_text": text,
+        "content_sha256": se_types::hex_lower(&Sha256::digest(text)),
     })
 }
 

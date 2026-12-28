@@ -1,7 +1,7 @@
 //! What `se agent import` refuses, repeats, and admits it could not keep.
 use crate::home::*;
 use serde_json::{Value, json};
-use std::{fs, process::Command};
+use std::fs;
 
 /// Protects: a taken name changes nothing; the same request returns the agent
 /// it created; the same key for anything else is refused.
@@ -31,7 +31,7 @@ fn an_import_never_overwrites_and_repeats_safely() -> Check {
     let taken = home.refused(&["agent", "import", &file])?;
     assert_eq!(
         (&taken["code"], &taken["committed"]),
-        (&json!("state-conflict"), &json!("no")),
+        (&json!("agent-name-conflict"), &json!("no")),
         "{taken}"
     );
     assert!(taken["remedy"].to_string().contains("--name"), "{taken}");
@@ -39,7 +39,7 @@ fn an_import_never_overwrites_and_repeats_safely() -> Check {
 
     for hosted in [false, true] {
         if hosted {
-            home.json(&["up"])?;
+            home.up()?;
         }
         let name = if hosted { "hosted" } else { "direct" };
         let args = ["agent", "import", &file, "--name", name, "--key", name];
@@ -92,6 +92,14 @@ fn an_import_names_what_it_could_not_keep() -> Check {
     alien["provider"] = json!("martian");
     sessions.push(alien);
     let turns = history["turns"].as_array_mut().ok_or("turns")?;
+    turns.push(json!({
+        "session": 0, "at_us": 1_760_000_009_000_000_i64, "role": "assistant",
+        "published": {
+            "conversation": "conversation", "harness": "fixture", "model_provider": "fixture",
+            "model": "fixture-1", "turn": "published-1", "occurred_at_us": 1_760_000_009_000_000_i64,
+            "prose": { "text": "said", "tone": "warm" },
+        },
+    }));
     let mut lost = turns[0].clone();
     lost["session"] = json!(1);
     turns.push(lost.clone());
@@ -116,6 +124,7 @@ fn an_import_names_what_it_could_not_keep() -> Check {
         ("avatar", 1),
         ("history.sessions[].branch", 2),
         ("history.turns[].emotion", 6),
+        ("history.turns[].published.prose.tone", 1),
         ("history.sessions[]", 1),
         ("history.turns[]", 1),
         ("history.turns[]", 1),
@@ -127,11 +136,12 @@ fn an_import_names_what_it_could_not_keep() -> Check {
     );
     assert_eq!(
         (&imported["turns"], &imported["sessions"]),
-        (&json!(4), &json!(1))
+        (&json!(5), &json!(1))
     );
     let warnings = imported["warnings"].to_string();
     assert!(
-        warnings.contains("lab-harness") && warnings.contains("`lab` is not defined"),
+        warnings.contains("se agent configure pioneer --harness")
+            && warnings.contains("`lab` is not defined"),
         "{warnings}"
     );
     let plain = home.plain(&["agent", "import", &file, "--name", "second"])?;
@@ -167,14 +177,23 @@ fn an_import_names_what_it_could_not_keep() -> Check {
 fn an_import_reads_only_a_real_bundle() -> Check {
     let home = Home::new("wary-home")?;
     let good = save(&home, "good.json", &bundle("honest"))?;
-    let link = home.file("link.json");
-    std::os::unix::fs::symlink(&good, &link)?;
-    let pipe = home.file("pipe.json");
-    assert!(Command::new("mkfifo").arg(&pipe).status()?.success());
     let large = home.file("large.json");
     fs::write(&large, vec![b' '; 960 * 1024 + 1])?;
     let folder = home.root.path().display().to_string();
-    let mut broken = vec![link, pipe, large, folder, home.file("missing.json")];
+    let mut broken = vec![large, folder, home.file("missing.json")];
+    #[cfg(unix)]
+    {
+        let link = home.file("link.json");
+        std::os::unix::fs::symlink(&good, &link)?;
+        let pipe = home.file("pipe.json");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&pipe)
+                .status()?
+                .success()
+        );
+        broken.extend([link, pipe]);
+    }
     let change = |path: &str, edit: &dyn Fn(&mut Value)| -> Fallible<String> {
         let mut value = bundle("honest");
         value["history"] = conversation(2, "words");
@@ -197,6 +216,21 @@ fn an_import_reads_only_a_real_bundle() -> Check {
             it["history"]["turns"][0]["at_us"] = json!(-1)
         })?,
         change("shape.json", &|it| it["agent"] = json!([]))?,
+        // Values without names could say one thing to whoever checks a
+        // permission and another to whoever saves it.
+        change("unnamed.json", &|it| {
+            it["agent"] = json!([
+                "honest",
+                null,
+                "claude",
+                null,
+                null,
+                null,
+                {},
+                "default",
+                "workspace-write"
+            ]);
+        })?,
         change("note.json", &|it| {
             it["working_note"] = json!({"text": "x".repeat(16 * 1024 + 1), "saved_at_us": 1});
         })?,
@@ -207,7 +241,7 @@ fn an_import_reads_only_a_real_bundle() -> Check {
     let events = home.events()?;
     for hosted in [false, true] {
         if hosted {
-            home.json(&["up"])?;
+            home.up()?;
         }
         for path in &broken {
             let refused = home.refused(&["agent", "import", path])?;
@@ -225,5 +259,40 @@ fn an_import_reads_only_a_real_bundle() -> Check {
     let piped = home.json_from(&fs::read(&good)?, &["agent", "import", "-"])?;
     assert_eq!(piped["agent"]["name"], "honest");
     assert_eq!(home.names()?, ["main", "honest"]);
+    Ok(())
+}
+
+/// Protects: however much of a bundle is unknown and however long its labels
+/// are, a running host's reply to the committed import still fits.
+#[test]
+fn a_committed_import_always_gets_its_reply() -> Check {
+    let home = Home::new("crowded-home")?;
+    let mut crowded = bundle("crowd");
+    let long = "\\\"".repeat(20_000);
+    for label in ["project_id", "project", "agent_id", "exported_at"] {
+        crowded["source"][label] = json!(long);
+    }
+    for at in 0..200 {
+        crowded[format!("{at} {}", "\"".repeat(400))] = json!(1);
+    }
+    crowded["history"] = conversation(1000, "words");
+    let turns = crowded["history"]["turns"].as_array_mut().ok_or("turns")?;
+    for (at, turn) in turns.iter_mut().enumerate().skip(10) {
+        turn["role"] = json!(format!("{at} {}", "\"".repeat(80)));
+    }
+    let file = save(&home, "crowded.json", &crowded)?;
+    home.up()?;
+    let imported = home.json(&["agent", "import", &file])?;
+    assert_eq!(
+        (&imported["outcome"], &imported["turns"]),
+        (&json!("imported"), &json!(10))
+    );
+    let unsupported = imported["unsupported"].as_array().ok_or("unsupported")?;
+    assert_eq!(unsupported.len(), 65);
+    let counted: u64 = unsupported
+        .iter()
+        .filter_map(|field| field["count"].as_u64())
+        .sum();
+    assert_eq!(counted, 200 + 990, "{unsupported:?}");
     Ok(())
 }

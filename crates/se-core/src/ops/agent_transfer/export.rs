@@ -13,6 +13,8 @@ use se_types::{AgentId, Read, Result, SeError};
 use sha2::{Digest, Sha256};
 
 const OP: &str = "agent.export";
+/// Longest profile name an import accepts.
+const MAX_PROFILE_BYTES: usize = 64;
 
 /// The bundle and its description. The caller writes the file, or returns the
 /// bundle itself.
@@ -34,7 +36,7 @@ pub fn read<R: Snapshot>(
         .map_err(|error| store_error(&error))?;
     let mut redaction = Redaction::default();
     let mut warnings = Vec::new();
-    let settings = settings(&agent, &mut redaction, cx)?;
+    let settings = settings(&agent, &mut redaction, &mut warnings, cx)?;
     let working_note = note(&agent, &mut redaction, &mut warnings, cx)?;
     let project = ops::receipt::named_project(cx)?;
     let now = i64::try_from(now.get())
@@ -43,7 +45,7 @@ pub fn read<R: Snapshot>(
         schema: bundle::BUNDLE_SCHEMA.into(),
         source: Source {
             project_id: project.id.to_string(),
-            project: project.name,
+            project: redaction.clean(project.name)?,
             agent_id: agent.to_string(),
             exported_at: ops::receipt::timestamp(now)?,
         },
@@ -59,6 +61,7 @@ pub fn read<R: Snapshot>(
         cx,
     )?;
     warnings.extend(gathered.warnings);
+    warnings.extend(redaction.warning());
     document.history = gathered.history;
     // Encoded from the value the caller gets, so whoever writes it out holds
     // the very bytes described here.
@@ -120,6 +123,7 @@ pub(super) fn saved_agent<R: Snapshot>(cx: &mut Cx<'_, R>, selector: &str) -> Re
 fn settings<R: Snapshot>(
     agent: &AgentId,
     redaction: &mut Redaction,
+    warnings: &mut Vec<String>,
     cx: &mut Cx<'_, R>,
 ) -> Result<Settings> {
     const RECOVERY: &str = "Restore access to this agent's saved records, then export it again.";
@@ -158,19 +162,57 @@ fn settings<R: Snapshot>(
             "current event is not a saved profile",
         ));
     };
+    let clean_name = redaction.clean(name.clone())?;
+    let name = if clean_name == name {
+        name
+    } else {
+        warnings.push("This agent's name held something shaped like a credential. Import it under a name of its own with --name <name>.".into());
+        registrable(&clean_name)
+    };
+    let mut kept = |label: &str, value: Option<String>| redaction.setting(label, value, warnings);
+    let saved = profile.provider_settings;
+    let mut provider_settings = se_types::ProviderSettings {
+        model_provider: kept("model provider", saved.model_provider)?,
+        base_url: kept("base URL", saved.base_url)?,
+        wire_api: kept("wire API", saved.wire_api)?,
+        reasoning_effort: kept("reasoning effort", saved.reasoning_effort)?,
+        context_window: saved.context_window,
+    };
+    if provider_settings.model_provider.is_none() {
+        // Both belong to the provider that is named beside them.
+        provider_settings.base_url = None;
+        provider_settings.wire_api = None;
+    }
     Ok(Settings {
         name,
-        role: role.map(|role| redaction.clean(role)).transpose()?,
+        harness: kept("harness", profile.harness)?,
+        model: kept("model", profile.model)?,
+        effort: kept("effort", profile.effort)?,
+        provider_settings: provider_settings.into(),
+        role: role
+            .map(|role| redaction.clean_within(role, ops::inputs::MAX_ROLE_BYTES))
+            .transpose()?,
         provider: profile.provider.id().into(),
-        harness: profile.harness,
-        model: profile.model,
-        effort: profile.effort,
-        provider_settings: profile.provider_settings.into(),
-        profile: profile.named_profile,
+        profile: redaction.clean_within(profile.named_profile, MAX_PROFILE_BYTES)?,
         permission: permission(profile.permission).into(),
         external: profile.external,
         can_create: can_create(agent, cx)?,
     })
+}
+
+/// What is left of a redacted name, in characters a name may have.
+fn registrable(name: &str) -> String {
+    let kept: String = name
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || " ._-".contains(*ch))
+        .take(64)
+        .collect();
+    let kept = kept.trim_start_matches(|ch: char| !ch.is_ascii_alphanumeric());
+    if kept.is_empty() {
+        "agent".into()
+    } else {
+        kept.into()
+    }
 }
 
 /// How a bundle spells what a permission profile allowed.
@@ -231,7 +273,7 @@ fn note<R: Snapshot>(
     };
     match text {
         StoredText::Present(text) => Ok(Some(Note {
-            text: redaction.clean(text)?,
+            text: redaction.clean_within(text, se_types::WORKING_STATE_MAX_BYTES)?,
             saved_at_us,
         })),
         StoredText::Erased { .. } => {
@@ -244,10 +286,12 @@ fn note<R: Snapshot>(
 }
 
 /// Removes anything shaped like a credential from text that leaves the home,
-/// and counts the texts it had to change.
-#[derive(Default)]
+/// and counts the texts it had to change. The mark it leaves can be longer than
+/// what it replaces, so a text at its limit is cut again to fit it.
+#[derive(Clone, Copy, Default)]
 pub(super) struct Redaction {
     pub changed: u64,
+    shortened: u64,
 }
 impl Redaction {
     pub fn clean(&mut self, text: String) -> Result<String> {
@@ -257,5 +301,46 @@ impl Redaction {
         }
         self.changed += 1;
         Ok(cleaned.into_owned())
+    }
+
+    /// [`Self::clean`], within the `limit` an import holds this text to.
+    pub fn clean_within(&mut self, text: String, limit: usize) -> Result<String> {
+        let mut text = self.clean(text)?;
+        if text.len() > limit {
+            text.truncate(text.floor_char_boundary(limit));
+            self.shortened += 1;
+        }
+        Ok(text)
+    }
+
+    /// A saved setting, left out when it held a credential: what remained of
+    /// it would no longer set anything.
+    fn setting(
+        &mut self,
+        label: &str,
+        value: Option<String>,
+        warnings: &mut Vec<String>,
+    ) -> Result<Option<String>> {
+        let before = self.changed;
+        let Some(value) = value.map(|value| self.clean(value)).transpose()? else {
+            return Ok(None);
+        };
+        if self.changed == before {
+            return Ok(Some(value));
+        }
+        warnings.push(format!(
+            "The saved {label} held something shaped like a credential, so it is not in this bundle. Set it again after the import with `se agent configure`."
+        ));
+        Ok(None)
+    }
+
+    fn warning(&self) -> Option<String> {
+        (self.shortened > 0).then(|| {
+            format!(
+                "{} cut to fit after a credential was removed from {}.",
+                super::counted(self.shortened, "text was", "texts were"),
+                if self.shortened == 1 { "it" } else { "them" }
+            )
+        })
     }
 }

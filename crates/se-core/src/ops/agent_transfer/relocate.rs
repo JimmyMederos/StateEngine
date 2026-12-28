@@ -4,6 +4,7 @@
 use super::{
     AgentMove, AgentMoveOutput, AgentMovedView, admit, conflict,
     export::{moved, saved_agent},
+    require_schema,
 };
 use crate::{
     commit::{Cx, OpStep},
@@ -25,15 +26,19 @@ pub struct AgentMoveThen {
 
 /// Whether this request already committed, so its agent is closed and its
 /// file was written then.
-pub fn already_moved<R: Snapshot>(key: &IdempotencyKey, cx: &mut Cx<'_, R>) -> Result<bool> {
-    Ok(replayed(key, cx)?.is_some())
+pub fn already_moved<R: Snapshot>(input: &AgentMove, cx: &mut Cx<'_, R>) -> Result<bool> {
+    admit(OP, cx)?;
+    let agent = saved_agent(cx, &input.agent)?;
+    Ok(replayed(&input.idempotency_key, &agent, cx)?.is_some())
 }
 
-/// The agent an already committed move with this key closed, and where to.
+/// The change the already committed move of `agent` with this key was based
+/// on. The same key for anything else, another agent's move included, refuses.
 fn replayed<R: Snapshot>(
     key: &IdempotencyKey,
+    agent: &AgentId,
     cx: &mut Cx<'_, R>,
-) -> Result<Option<(AgentId, String, u64)>> {
+) -> Result<Option<u64>> {
     let receipt = cx
         .read
         .operation_receipt(cx.admission.actor.clone(), key.clone())
@@ -47,9 +52,9 @@ fn replayed<R: Snapshot>(
         "Retry the original agent move in this project with the same --key; do not allocate a new key.",
     )?;
     let event = ops::receipt::committed_event(cx.read, &receipt)?;
-    match event.body {
-        EventBody::AgentMoved { agent, to, through } => Ok(Some((agent, to, through))),
-        _ => Err(SeError::new(Detail::IdempotencyKeyReused(
+    match event.body.agent_moved() {
+        Some((moved, _, through)) if moved == agent => Ok(Some(through)),
+        Some(_) | None => Err(SeError::new(Detail::IdempotencyKeyReused(
             details::IdempotencyKeyReused {
                 key: key.to_string(),
                 original_event: receipt.primary_event,
@@ -58,11 +63,12 @@ fn replayed<R: Snapshot>(
     }
 }
 
-/// Refuses while the agent is closed or live. The write checks both again in
-/// its own transaction; asking first keeps a file from being written for a
-/// move that cannot happen.
+/// Refuses while the agent is closed, live or holding work. The write checks
+/// all of it again in its own transaction; asking first keeps a file from
+/// being written for a move that cannot happen.
 pub fn require_movable<R: Snapshot>(selector: &str, cx: &mut Cx<'_, R>) -> Result<AgentId> {
     admit(OP, cx)?;
+    require_schema(OP, cx.read)?;
     let agent = saved_agent(cx, selector)?;
     if cx
         .read
@@ -88,6 +94,20 @@ pub fn require_movable<R: Snapshot>(selector: &str, cx: &mut Cx<'_, R>) -> Resul
             ),
         ));
     }
+    let held = cx
+        .read
+        .held_assignments(
+            &agent,
+            se_store::read_budget(None, 1, 64 * 1024, std::time::Duration::from_secs(2)),
+        )
+        .map_err(|error| store_error(&error))?;
+    if !held.items().is_empty() {
+        return Err(conflict(
+            OP,
+            "this agent holds open assignments, which stay in this home".into(),
+            "Find them with `se assignment list`, record each outcome with `se assignment write --action done` or `--action hand-back`, then move the agent.".into(),
+        ));
+    }
     Ok(agent)
 }
 
@@ -98,23 +118,24 @@ pub fn plan<R: Snapshot>(
 ) -> Result<PlanStep> {
     input.validate()?;
     admit(OP, cx)?;
-    let (agent, to, through) = match replayed(&input.idempotency_key, cx)? {
+    let agent = saved_agent(cx, &input.agent)?;
+    let to = input.to;
+    let through = match replayed(&input.idempotency_key, &agent, cx)? {
         // The store compares this request with the original before it applies
         // anything; the original's own position keeps the retry well formed.
-        Some((agent, _, through)) => (agent, input.to, through),
+        Some(through) => through,
         None => {
-            let agent = require_movable(&input.agent, cx)?;
+            require_movable(&input.agent, cx)?;
             let cursor = input.through.as_ref().ok_or_else(|| {
                 SeError::invalid(
                     "through",
                     "the `through` of this agent's export. Move an agent with `se agent export <agent> --move-to <home> --output <file>`",
                 )
             })?;
-            let through = cx
-                .read
+            cx.read
                 .cursor_position(cursor, PositionPurpose::Continuity(agent.clone()))
-                .map_err(|error| store_error(&error))?;
-            (agent, input.to, through.sequence())
+                .map_err(|error| store_error(&error))?
+                .sequence()
         }
     };
     let intent = serde_json::json!({"agent": agent, "to": to});
@@ -185,6 +206,27 @@ pub(crate) fn refuse_moved<R: Snapshot>(op: &str, agent: &AgentId, read: &mut R)
         Some(moved) => Err(moved_refusal(op, &moved)),
         None => Ok(()),
     }
+}
+
+/// [`refuse_moved`] for a keyed write the agent may have made before it moved:
+/// that request still gets its receipt, which the store finds by its key.
+pub(crate) fn refuse_moved_write<R: Snapshot>(
+    op: &str,
+    agent: &AgentId,
+    key: &IdempotencyKey,
+    cx: &mut Cx<'_, R>,
+) -> Result<()> {
+    let Some(moved) = moved(agent, cx.read)? else {
+        return Ok(());
+    };
+    let receipt = cx
+        .read
+        .operation_receipt(cx.admission.actor.clone(), key.clone())
+        .map_err(|error| store_error(&error))?;
+    if matches!(receipt, Read::Absent { .. }) {
+        return Err(moved_refusal(op, &moved));
+    }
+    Ok(())
 }
 
 fn moved_refusal(op: &str, moved: &AgentMovedView) -> SeError {

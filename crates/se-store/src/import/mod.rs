@@ -129,6 +129,7 @@ pub(crate) fn validate_batch(c: &Connection, batch: &AtomicBatch) -> StoreResult
         ));
     }
     if transfer {
+        crate::apply::moved::require_schema(&crate::connection::info(c)?)?;
         transfer::validate(batch)?;
     }
     use EventBody::*;

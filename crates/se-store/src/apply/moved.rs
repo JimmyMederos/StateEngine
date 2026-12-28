@@ -2,7 +2,7 @@
 //! agent gives. The mark closes the principal exactly as retirement does, so
 //! every guard and roster that honours one honours the other.
 use super::{Ctx, invalid_transition, reference_missing};
-use crate::{error::*, identity, read::moved::PUBLISHED_TURNS_SCHEMA, *};
+use crate::{error::*, identity, *};
 use rusqlite::{Connection, OptionalExtension};
 
 /// What a write for a moved agent refuses with.
@@ -12,21 +12,31 @@ fn refusal(to: &str) -> String {
     )
 }
 
+/// Older versions of StateEngine cannot read what an agent transfer writes, so
+/// it needs the schema that keeps them out of the store.
+pub(crate) fn require_schema(info: &StoreInfo) -> StoreResult<()> {
+    if info.schema_version >= AGENT_TRANSFER_SCHEMA {
+        return Ok(());
+    }
+    Err(fail(
+        StoreErrorCode::MigrationFailed,
+        format!(
+            "carrying an agent between homes requires schema {AGENT_TRANSFER_SCHEMA}; start se up for the verified migration"
+        ),
+    ))
+}
+
 /// Closes `agent` here, recording where it went. Refuses while anything of it
-/// is live, and when it changed after the export the move is based on: the
-/// exported copy would silently miss that change.
+/// is live, while it holds work that would stay behind unclosable, and when it
+/// changed after the export the move is based on: the exported copy would
+/// silently miss that change.
 pub(super) fn apply(
     x: &Ctx<'_>,
     agent: &se_types::AgentId,
     to: &str,
     through: u64,
 ) -> StoreResult<()> {
-    if x.info.schema_version < PUBLISHED_TURNS_SCHEMA {
-        return Err(fail(
-            StoreErrorCode::MigrationFailed,
-            "moving an agent requires schema 18; start se up for the verified migration",
-        ));
-    }
+    require_schema(x.info)?;
     if !x.owner()? {
         return Err(fail(
             StoreErrorCode::CreatorControlRefused,
@@ -68,6 +78,11 @@ pub(super) fn apply(
             "cannot move an agent while it still has live sessions or unreleased processes; stop it, then move it",
         ));
     }
+    if holds_work(x.c, project, &target)? {
+        return Err(invalid_transition(
+            "cannot move an agent while it holds open assignments; record their outcome or hand them back, then move it",
+        ));
+    }
     let changed =
         crate::read::moved::last_change(x.c, x.info, project, &target, x.s).map_err(sql)?;
     if u64::try_from(changed).map_err(invalid)? > through {
@@ -92,10 +107,18 @@ pub(super) fn apply(
 
 /// Where the agent closed at `closed` was moved; `None` when it was retired.
 pub(super) fn target(c: &Connection, info: &StoreInfo, closed: i64) -> StoreResult<Option<String>> {
-    Ok(match crate::read::load_event(c, closed, info)?.body {
-        EventBody::AgentMoved { to, .. } => Some(to),
-        _ => None,
-    })
+    let event = crate::read::load_event(c, closed, info)?;
+    Ok(event.body.agent_moved().map(|(_, to, _)| to.to_owned()))
+}
+
+/// Whether an assignment the agent holds is still to be settled.
+pub(super) fn holds_work(c: &Connection, project: &[u8], agent: &[u8]) -> StoreResult<bool> {
+    c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM assignments WHERE project_id=? AND assignee_id=? AND state IN ('open','working','blocked'))",
+        rusqlite::params![project, agent],
+        |row| row.get(0),
+    )
+    .map_err(sql)
 }
 
 /// The refusal for a principal closed at `closed`: moved agents name where
@@ -111,7 +134,7 @@ pub(super) fn closed_refusal(c: &Connection, info: &StoreInfo, closed: i64) -> B
 /// Refuse a change to an agent that was moved away. Retired temporary agents
 /// keep whatever the caller already allows them.
 pub(super) fn refuse(x: &Ctx<'_>, agent: &se_types::AgentId) -> StoreResult<()> {
-    if x.info.schema_version < 17 {
+    if x.info.schema_version < AGENT_TRANSFER_SCHEMA {
         return Ok(());
     }
     let key = identity::key(x.c, "agent", agent.as_str(), x.s, false)?;

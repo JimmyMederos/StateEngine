@@ -1,7 +1,11 @@
 //! Windows `NtCreateFile` / `FileIdInfo` / `FileFullDirectoryInfo` /
 //! `FileBasicInfo` / `FileDispositionInfo` handle-anchored directory ops.
 use super::{ChildInfo, ChildKind, DeleteChildError, DirOpError, NodeId};
-use crate::windows::file::{file_id, file_information};
+use crate::windows::{
+    acl,
+    allocation::Allocation,
+    file::{file_id, file_information},
+};
 use std::{
     ffi::{OsStr, OsString},
     fs::{File, OpenOptions},
@@ -68,6 +72,7 @@ fn nt_open_relative(
     share: u32,
     disposition: u32,
     options: u32,
+    security: Option<&Allocation>,
 ) -> io::Result<File> {
     let mut units = name.map(wide_literal_name).transpose()?.unwrap_or_default();
     let byte_len = u16::try_from(units.len().saturating_mul(2))
@@ -86,13 +91,14 @@ fn nt_open_relative(
         RootDirectory: parent.as_raw_handle(),
         ObjectName: &mut ustr,
         Attributes: 0x40, // OBJ_CASE_INSENSITIVE
-        SecurityDescriptor: ptr::null_mut(),
+        SecurityDescriptor: security.map_or(ptr::null(), |held| held.as_ptr().cast_const().cast()),
         SecurityQualityOfService: ptr::null_mut(),
     };
     let mut raw = ptr::null_mut();
     // SAFETY: zeroed `IO_STATUS_BLOCK` is valid POD for `NtCreateFile`.
     let mut iosb: IO_STATUS_BLOCK = unsafe { zeroed() };
-    // SAFETY: `attrs` references a live parent handle and valid name descriptor.
+    // SAFETY: `attrs` references a live parent handle, a valid name descriptor and
+    // either no security descriptor or one its borrowed owner keeps allocated.
     // A zero-length name with a null buffer opens the directory itself.
     let status = unsafe {
         NtCreateFile(
@@ -195,6 +201,7 @@ fn delete_on_verified_handle(
         share,
         FILE_OPEN,
         FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT | type_opt,
+        None,
     )
     .map_err(DeleteChildError::Io)?;
 
@@ -218,6 +225,7 @@ fn delete_on_verified_handle(
             share,
             FILE_OPEN,
             FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT | type_opt,
+            None,
         )
         .map_err(DeleteChildError::ClearReadonlyFailed)?;
         let rw_info = file_information(&rw).map_err(DeleteChildError::Io)?;
@@ -324,6 +332,7 @@ impl DirHandle {
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             FILE_OPEN,
             FILE_OPEN_REPARSE_POINT | FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+            None,
         )
         .map_err(|err| match err.kind() {
             io::ErrorKind::NotFound => DirOpError::NotFound,
@@ -351,6 +360,7 @@ impl DirHandle {
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             FILE_OPEN,
             FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+            None,
         )?;
         let mut names = Vec::new();
         // 8-byte aligned buffer for `FILE_FULL_DIR_INFO` records.
@@ -389,6 +399,7 @@ impl DirHandle {
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             FILE_OPEN,
             FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+            None,
         )
         .map_err(|err| match err.kind() {
             io::ErrorKind::NotFound => DirOpError::NotFound,
@@ -409,6 +420,7 @@ impl DirHandle {
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             FILE_OPEN,
             FILE_OPEN_REPARSE_POINT | FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+            None,
         )
         .map_err(|err| match err.kind() {
             io::ErrorKind::NotFound => DirOpError::NotFound,
@@ -432,18 +444,26 @@ impl DirHandle {
         Ok(buf)
     }
 
-    pub(super) fn create_child_file_exclusive(&self, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
+    pub(super) fn create_child_file_exclusive(
+        &self,
+        name: &OsStr,
+        bytes: &[u8],
+    ) -> io::Result<NodeId> {
+        let private = acl::owner_only_descriptor()?;
+        // Shared with nobody until the last byte is flushed.
         let mut file = nt_open_relative(
             &self.file,
             Some(name),
-            FILE_WRITE_DATA | SYNCHRONIZE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            0,
             FILE_CREATE,
             FILE_OPEN_REPARSE_POINT | FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+            Some(&private),
         )?;
+        let id = node_id_from_handle(&file)?;
         file.write_all(bytes)?;
         file.sync_data()?;
-        Ok(())
+        Ok(id)
     }
 
     pub(super) fn unlink_child_file(

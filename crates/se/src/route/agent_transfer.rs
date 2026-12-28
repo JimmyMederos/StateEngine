@@ -16,7 +16,8 @@ use se_core::{
 };
 use se_native_path::dir_ops::{DirHandle, DirOpError, NodeId};
 use se_store::Snapshot as _;
-use se_types::{Code, Detail, ErrorCommitted, Result, SeError, details, terminal};
+use se_types::{Detail, ErrorCommitted, Result, SeError, details, terminal};
+use sha2::{Digest as _, Sha256};
 use std::{
     ffi::OsString,
     io::{self, Read as _},
@@ -145,19 +146,16 @@ pub(super) fn relocate(
             "agent move",
             "the runtime answered with another output",
         )),
-        Err(error) if refused(&error) => {
-            let error = error.with_committed(ErrorCommitted::No);
-            Err(match file.remove() {
-                Ok(()) => error,
-                Err(left) => noting(
-                    error,
-                    &format!(
-                        "The bundle at {} could not be removed ({left}); delete it, or keep it as a copy.",
-                        shown(&path)
-                    ),
+        Err(error) if error.body.committed() == ErrorCommitted::No => Err(match file.remove() {
+            Ok(()) => error,
+            Err(left) => noting(
+                error,
+                &format!(
+                    "The bundle at {} could not be removed ({left}); delete it, or keep it as a copy.",
+                    shown(&path)
                 ),
-            })
-        }
+            ),
+        }),
         Err(error) => Err(noting(
             error,
             &format!(
@@ -179,7 +177,7 @@ fn export_to_move(
         read: snapshot,
         admission: &caller.admission,
     };
-    if agent_transfer::already_moved(&input.idempotency_key, &mut cx)? {
+    if agent_transfer::already_moved(input, &mut cx)? {
         return Ok(None);
     }
     agent_transfer::require_movable(&input.agent, &mut cx)?;
@@ -190,12 +188,6 @@ fn export_to_move(
         output: None,
     };
     agent_transfer::export(&request, se_types::UnixMicros::new(now)?, &mut cx).map(Some)
-}
-
-/// Whether the store turned the move down. It reports a conflict only from
-/// inside the transaction it then rolls back.
-fn refused(error: &SeError) -> bool {
-    error.body.committed() == ErrorCommitted::No || error.code() == Code::StateConflict
 }
 
 /// The same error with one more thing the owner should know.
@@ -212,6 +204,7 @@ struct BundleFile {
     folder: DirHandle,
     name: OsString,
     id: NodeId,
+    sha256: String,
 }
 
 impl BundleFile {
@@ -241,7 +234,7 @@ impl BundleFile {
             .map_err(|error| refuse(format!("its folder: {error}"), FOLDER))?;
         let folder = DirHandle::open_root(&parent)
             .map_err(|error| refuse(format!("its folder {}", folder_error(&error)), FOLDER))?;
-        folder
+        let id = folder
             .create_child_file_exclusive(name, bytes)
             .map_err(|error| {
                 if error.kind() == io::ErrorKind::AlreadyExists {
@@ -252,23 +245,24 @@ impl BundleFile {
                     "Free some space or name another place with --output. Delete the file if part of it was written.",
                 )
             })?;
-        let id = folder
-            .inspect_child(name)
-            .map_err(|error| {
-                refuse(
-                    format!("was written but {}", folder_error(&error)),
-                    "Check the file, then retry with another --output.",
-                )
-            })?
-            .id;
         Ok(Self {
             folder,
             name: name.to_owned(),
             id,
+            sha256: hex_digest(bytes),
         })
     }
 
+    /// Removes the file if it is still the one written here, by identity and
+    /// content: a file system may give a new file a removed one's identity.
     fn remove(self) -> std::result::Result<(), String> {
+        let bytes = self
+            .folder
+            .read_child_file(&self.name, bundle::MAX_BUNDLE_BYTES)
+            .map_err(|error| folder_error(&error))?;
+        if hex_digest(&bytes) != self.sha256 {
+            return Err("another file took its place".into());
+        }
         self.folder
             .unlink_child_file(&self.name, Some(self.id))
             .map_err(|error| match error {
@@ -280,6 +274,10 @@ impl BundleFile {
                 | se_native_path::dir_ops::DeleteChildError::Io(error) => error.to_string(),
             })
     }
+}
+
+fn hex_digest(bytes: &[u8]) -> String {
+    se_types::hex_lower(&Sha256::digest(bytes))
 }
 
 fn exists(path: &Path) -> SeError {

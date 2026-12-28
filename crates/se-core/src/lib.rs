@@ -14,6 +14,7 @@ pub mod project_row;
 pub mod scope;
 pub mod store_error;
 
+mod harness_choice;
 pub mod harness_selection;
 pub mod registry;
 pub mod remote;

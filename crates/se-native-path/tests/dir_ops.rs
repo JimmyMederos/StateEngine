@@ -223,7 +223,13 @@ fn exclusive_create_writes_once_and_refuses_every_collision() -> Check {
     let scratch = Scratch::new("exclusive")?;
     fs::create_dir(scratch.child("a-dir"))?;
     let root = DirHandle::open_root(scratch.path())?;
-    root.create_child_file_exclusive(OsStr::new("created.txt"), b"first")?;
+    let created = root.create_child_file_exclusive(OsStr::new("created.txt"), b"first")?;
+    assert_eq!(
+        created,
+        root.inspect_child(OsStr::new("created.txt"))?.id,
+        "the reported identity is not the created file's"
+    );
+    only_this_user_opens(&scratch.child("created.txt"))?;
     assert_eq!(
         root.read_child_file(OsStr::new("created.txt"), 64)?,
         b"first"
@@ -630,5 +636,35 @@ fn directory_open_accepts_a_long_plain_path() -> Check {
     fs::create_dir_all(&path)?;
     fs::write(path.join("entry"), [])?;
     assert_eq!(names(&DirHandle::open_root(&path)?)?, ["entry"]);
+    Ok(())
+}
+
+#[cfg(unix)]
+fn only_this_user_opens(path: &Path) -> Check {
+    let mode = std::os::unix::fs::PermissionsExt::mode(&fs::metadata(path)?.permissions());
+    assert_eq!(mode & 0o777, 0o600);
+    Ok(())
+}
+
+/// The file belongs to this user, who is its only reader, whatever its folder
+/// would have handed down.
+#[cfg(windows)]
+fn only_this_user_opens(path: &Path) -> Check {
+    use se_native_path::windows::{acl::SecurityDescriptor, sid::ProcessUser};
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Security::{
+        Authorization::SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+    };
+    const ASKED: u32 = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    let file = fs::File::open(path)?;
+    // SAFETY: `file` stays open, with read-control access, throughout the query.
+    let descriptor =
+        unsafe { SecurityDescriptor::query(file.as_raw_handle(), SE_FILE_OBJECT, ASKED) }?;
+    let user = ProcessUser::current().map_err(|error| format!("{error:?}"))?;
+    let sid = user.text();
+    assert_eq!(
+        descriptor.sddl(ASKED)?,
+        format!("O:{sid}D:P(A;;FA;;;{sid})")
+    );
     Ok(())
 }

@@ -17,6 +17,16 @@ const MAX_PROSE_BYTES: usize = 1024 * 1024;
 /// Decision and paths together: what metadata readers such as Atlas receive.
 const MAX_METADATA_BYTES: usize = 64 * 1024;
 const MAX_PATHS: usize = 256;
+pub(super) const MAX_PATH_BYTES: usize = 4096;
+pub(super) const MAX_TITLE_BYTES: usize = 256;
+pub(super) const MAX_RATIONALE_BYTES: usize = 16 * 1024;
+pub(super) const MAX_SCOPE_BYTES: usize = 256;
+pub(super) const MAX_CONVERSATION_BYTES: usize = 256;
+pub(super) const MAX_HARNESS_BYTES: usize = 64;
+pub(super) const MAX_MODEL_PROVIDER_BYTES: usize = 64;
+pub(super) const MAX_MODEL_BYTES: usize = 128;
+const MAX_VENDOR_TURN_BYTES: usize = 256;
+pub(super) const MAX_NESTED_AGENT_BYTES: usize = 256;
 /// 9999-12-31T23:59:59.999999Z: every platform clock can represent it.
 pub const MAX_OCCURRED_AT_US: i64 = 253_402_300_799_999_999;
 
@@ -170,6 +180,16 @@ fn bounded(field: &str, value: &str, max: usize) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn check_paths(paths: &[String]) -> Result<()> {
+    if paths.len() > MAX_PATHS {
+        return Err(SeError::invalid("diff_summary.paths", "at most 256 paths"));
+    }
+    for path in paths {
+        bounded("diff_summary.paths", path, MAX_PATH_BYTES)?;
+    }
+    Ok(())
+}
+
 fn digest(hex: &str) -> Result<[u8; 32]> {
     let invalid = || SeError::invalid("content_sha256", "64 lowercase hex characters");
     if hex.len() != 64
@@ -188,11 +208,23 @@ fn digest(hex: &str) -> Result<[u8; 32]> {
 
 impl Validate for PublishTurnRequest {
     fn validate(&self) -> Result<()> {
-        bounded("conversation_id", &self.conversation_id, 256)?;
-        bounded("harness", &self.harness, 64)?;
-        bounded("model.provider", &self.model.provider, 64)?;
-        bounded("model.model", &self.model.model, 128)?;
-        bounded("vendor_turn_id", &self.vendor_turn_id, 256)?;
+        bounded(
+            "conversation_id",
+            &self.conversation_id,
+            MAX_CONVERSATION_BYTES,
+        )?;
+        bounded("harness", &self.harness, MAX_HARNESS_BYTES)?;
+        bounded(
+            "model.provider",
+            &self.model.provider,
+            MAX_MODEL_PROVIDER_BYTES,
+        )?;
+        bounded("model.model", &self.model.model, MAX_MODEL_BYTES)?;
+        bounded(
+            "vendor_turn_id",
+            &self.vendor_turn_id,
+            MAX_VENDOR_TURN_BYTES,
+        )?;
         if !(0..=MAX_OCCURRED_AT_US).contains(&self.occurred_at_us) {
             return Err(SeError::invalid(
                 "occurred_at_us",
@@ -241,16 +273,13 @@ impl Validate for PublishTurnRequest {
             {
                 return Err(SeError::invalid("diff_summary", "representable counts"));
             }
-            if diff.paths.len() > MAX_PATHS {
-                return Err(SeError::invalid("diff_summary.paths", "at most 256 paths"));
-            }
-            for path in &diff.paths {
-                bounded("diff_summary.paths", path, 4096)?;
-            }
+            check_paths(&diff.paths)?;
         }
         if let Some(decision) = &self.decision {
-            bounded("decision.title", &decision.title, 256)?;
-            if decision.rationale.len() > 16 * 1024 || decision.scope.len() > 256 {
+            bounded("decision.title", &decision.title, MAX_TITLE_BYTES)?;
+            if decision.rationale.len() > MAX_RATIONALE_BYTES
+                || decision.scope.len() > MAX_SCOPE_BYTES
+            {
                 return Err(SeError::invalid(
                     "decision",
                     "a rationale within 16 KiB and a scope within 256 bytes",
@@ -258,7 +287,11 @@ impl Validate for PublishTurnRequest {
             }
         }
         if let Some(nesting) = &self.nesting {
-            bounded("nesting.nested_agent_id", &nesting.nested_agent_id, 256)?;
+            bounded(
+                "nesting.nested_agent_id",
+                &nesting.nested_agent_id,
+                MAX_NESTED_AGENT_BYTES,
+            )?;
             if !(1..=64).contains(&nesting.depth) {
                 return Err(SeError::invalid("nesting.depth", "1 to 64"));
             }
@@ -341,38 +374,51 @@ pub struct PublishTurnThen {
     session: SessionId,
 }
 
-/// The one prose document: everything `se forget` must be able to remove.
-fn prose(input: &PublishTurnRequest) -> Result<Option<String>> {
-    let mut doc = serde_json::Map::new();
-    if let Some(decision) = &input.decision {
-        doc.insert(
-            "decision".into(),
-            serde_json::json!({"title":decision.title,"rationale":decision.rationale,"scope":decision.scope}),
-        );
+/// Everything a turn says in words, which `se forget` must be able to remove.
+pub(super) struct Prose<'a> {
+    pub decision: Option<&'a PublishedDecision>,
+    pub paths: &'a [String],
+    pub text: Option<&'a str>,
+}
+impl Prose<'_> {
+    fn metadata(&self) -> serde_json::Map<String, serde_json::Value> {
+        let mut doc = serde_json::Map::new();
+        if let Some(decision) = self.decision {
+            doc.insert(
+                "decision".into(),
+                serde_json::json!({"title":decision.title,"rationale":decision.rationale,"scope":decision.scope}),
+            );
+        }
+        if !self.paths.is_empty() {
+            doc.insert("paths".into(), serde_json::json!(self.paths));
+        }
+        doc
     }
-    if let Some(diff) = input.diff_summary.as_ref().filter(|d| !d.paths.is_empty()) {
-        doc.insert("paths".into(), serde_json::json!(diff.paths));
+
+    /// The one document stored for the turn; `None` when it says nothing.
+    pub(super) fn document(&self) -> Result<Option<String>> {
+        let mut doc = self.metadata();
+        if serde_json::Value::Object(doc.clone()).to_string().len() > MAX_METADATA_BYTES {
+            return Err(SeError::invalid(
+                "decision",
+                "decision and diff_summary.paths together within 64 KiB; list fewer paths",
+            ));
+        }
+        if let Some(text) = self.text {
+            doc.insert("text".into(), text.into());
+        }
+        if doc.is_empty() {
+            return Ok(None);
+        }
+        let text = serde_json::Value::Object(doc).to_string();
+        if text.len() > MAX_PROSE_BYTES {
+            return Err(SeError::invalid(
+                "body_text",
+                "body, decision and paths together within 1 MiB; send a shorter body and report body_omitted_bytes",
+            ));
+        }
+        Ok(Some(text))
     }
-    if serde_json::Value::Object(doc.clone()).to_string().len() > MAX_METADATA_BYTES {
-        return Err(SeError::invalid(
-            "decision",
-            "decision and diff_summary.paths together within 64 KiB; list fewer paths",
-        ));
-    }
-    if let Some(text) = &input.body_text {
-        doc.insert("text".into(), text.clone().into());
-    }
-    if doc.is_empty() {
-        return Ok(None);
-    }
-    let text = serde_json::Value::Object(doc).to_string();
-    if text.len() > MAX_PROSE_BYTES {
-        return Err(SeError::invalid(
-            "body_text",
-            "body, decision and paths together within 1 MiB; send a shorter body and report body_omitted_bytes",
-        ));
-    }
-    Ok(Some(text))
 }
 
 /// The request the idempotency key is bound to: the resolved agent and session,
@@ -454,7 +500,21 @@ pub fn write<R: Snapshot>(
         }
         _ => false,
     };
-    let body = prose(&input)?;
+    super::agent_transfer::refuse_moved_write(
+        "session.publish_turn",
+        &agent,
+        &input.idempotency_key,
+        cx,
+    )?;
+    let body = Prose {
+        decision: input.decision.as_ref(),
+        paths: input
+            .diff_summary
+            .as_ref()
+            .map_or(&[], |diff| diff.paths.as_slice()),
+        text: input.body_text.as_deref(),
+    }
+    .document()?;
     let turn = input.recorded(&agent, &session, body.is_some(), content_verified)?;
     let key = input.idempotency_key.clone();
     let intent = canonical_intent(&input, &turn)?;

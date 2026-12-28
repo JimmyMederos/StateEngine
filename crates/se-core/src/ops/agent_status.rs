@@ -1,4 +1,5 @@
 //! Saved identity and known session absence from the caller's store snapshot.
+use super::agent_session::LatestConversation;
 use super::{AgentRow, AgentShow, AgentStatusOutput};
 use crate::{commit::Cx, scope, store_error::store_error};
 use se_store::{Actor, AgentSelection, EventBody, ProjectionRecord, Snapshot};
@@ -208,6 +209,7 @@ fn from_principal<R: Snapshot>(
         &cx.admission.scope,
         profile.external,
         &session,
+        LatestConversation::of(&session, &conversation),
         &mut resume,
     );
     if let Some(moved) = &moved {
@@ -332,7 +334,7 @@ pub fn advises_external_bridge(
 pub fn advice_is_settled(row: &AgentRow) -> bool {
     advises_external_bridge(&row.session, &row.resume)
         || row.moved.is_some()
-        || row.resume.reason.as_deref() == Some(super::agent_session::IMPORTED_REASON)
+        || LatestConversation::of(&row.session, &row.conversation) == LatestConversation::Imported
 }
 
 fn external_seat_view(
@@ -340,6 +342,7 @@ fn external_seat_view(
     scope: &se_store::Scope,
     eligible: bool,
     session: &super::SessionView,
+    conversation: LatestConversation,
     resume: &mut super::ResumeCommand,
 ) -> Option<super::ExternalSeatView> {
     let is_external_session = session.surface.as_deref() == Some("external");
@@ -361,8 +364,7 @@ fn external_seat_view(
         resume.command = Some(bridge.command);
         resume.argv = Some(bridge.argv);
     } else if eligible
-        && (session.state == "never-launched"
-            || resume.reason.as_deref() == Some(super::agent_session::IMPORTED_REASON))
+        && (session.state == "never-launched" || conversation == LatestConversation::Imported)
     {
         let bridge = bridge();
         resume.mode = "external".into();

@@ -12,7 +12,30 @@ pub const HARNESS_CHANGED_REASON: &str = "The agent's harness changed since its 
 
 /// Reason reported when the latest conversation came from another data home,
 /// where the provider's own copy of it stayed.
-pub(super) const IMPORTED_REASON: &str = "This conversation was imported without the provider's own copy; launch without --resume to start a fresh one with its history as context.";
+const IMPORTED_REASON: &str = "This conversation was imported without the provider's own copy; launch without --resume to start a fresh one with its history as context.";
+
+/// The state of a conversation whose provider copy is known to be missing.
+const NO_CONVERSATION: &str = "none";
+
+/// What the store alone tells about an agent's latest conversation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LatestConversation {
+    /// None was recorded, or its record could not be read.
+    None,
+    /// Recorded in another data home, where the provider's copy stayed: no
+    /// provider file or process here can add to that.
+    Imported,
+    Recorded,
+}
+impl LatestConversation {
+    pub(super) fn of(session: &SessionView, conversation: &ConversationView) -> Self {
+        match (&session.session_id, &conversation.id) {
+            (None, _) => Self::None,
+            (Some(_), None) if conversation.state == NO_CONVERSATION => Self::Imported,
+            (Some(_), None | Some(_)) => Self::Recorded,
+        }
+    }
+}
 
 /// Current and original saved profiles from a profile projection record.
 pub(crate) fn profile_history(
@@ -207,19 +230,13 @@ fn read_inner<R: Snapshot>(
         profile,
         original_profile,
     );
-    let fresh = if harness_changed {
-        Some(HARNESS_CHANGED_REASON)
-    } else if conversation.is_none() && first.header.door == se_store::Door::Import {
-        Some(IMPORTED_REASON)
-    } else {
-        None
+    let imported = conversation.is_none() && first.header.door == se_store::Door::Import;
+    let (fresh, state) = match (harness_changed, imported) {
+        (true, _) => (Some(HARNESS_CHANGED_REASON), "unverifiable"),
+        (false, true) => (Some(IMPORTED_REASON), NO_CONVERSATION),
+        (false, false) => (None, "unverifiable"),
     };
     let resume = resume_advice(agent, &cx.admission.scope, fresh, reason);
-    let state = if fresh == Some(IMPORTED_REASON) {
-        "none"
-    } else {
-        "unverifiable"
-    };
     Ok((
         session,
         ConversationView {

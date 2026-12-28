@@ -85,12 +85,7 @@ fn execute_direct(
         "initialized direct store",
         "Restore access to the initialized store in this same data home before retrying with the original --key; do not recreate or replace the store.",
     )?;
-    let harness_prep = match &op {
-        AnyOp::AgentCreate(input) => input.harness.as_deref().map(|h| (h, input.provider)),
-        AnyOp::AgentConfigure(input) => input.harness.as_deref().map(|h| (h, None)),
-        _ => None,
-    };
-    let configuration = if let Some((harness, provider)) = harness_prep
+    let configuration = if let Some((harness, provider)) = op.selected_harness()
         && matches!(caller.admission.actor, se_store::Actor::Human(_))
         && caller.admission.session.is_none()
     {

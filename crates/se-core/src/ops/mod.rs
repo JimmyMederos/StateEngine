@@ -443,13 +443,15 @@ impl AnyOp {
         let bypasses = |profile: Option<&str>| {
             profile.is_some_and(|name| agent_config::profile_is_custom_bypass(name, configuration))
         };
+        if let Self::AgentImport(input) = self {
+            return Ok(bypasses(Some(&input.saved_profile()?)));
+        }
         Ok(self.requires_human_terminal()?
             || matches!(self, Self::ConfigSet(input)
                 if agent_config::selects_bypass(input, configuration))
             || matches!(self, Self::ProjectInit(input) if bypasses(input.profile.as_deref()))
             || matches!(self, Self::AgentCreate(input) if bypasses(input.profile.as_deref()))
-            || matches!(self, Self::AgentConfigure(input) if bypasses(input.profile.as_deref()))
-            || matches!(self, Self::AgentImport(input) if bypasses(input.saved_profile())))
+            || matches!(self, Self::AgentConfigure(input) if bypasses(input.profile.as_deref())))
     }
     /// Whether only the verified owner outside every StateEngine agent tree
     /// may make this call: a person or the owner's own standalone agent.

@@ -11,7 +11,7 @@ use crate::{
         inputs::{Validate as _, bounded},
         process_commit::{revision, session_credential_id},
         publish_turn::{
-            MAX_OCCURRED_AT_US, PublishTurnRequest, PublishedDiff, PublishedModel,
+            self, MAX_OCCURRED_AT_US, PublishTurnRequest, PublishedDiff, PublishedModel,
             PublishedNesting, PublishedRole, PublishedUsage,
         },
     },
@@ -431,12 +431,11 @@ fn published_turn(
     published: Published,
     nesting: Option<TurnNesting>,
 ) -> Result<(PublishedTurn, Option<String>)> {
-    let text = published
-        .prose
+    let prose = published.prose.unwrap_or_default();
+    let digest = prose
+        .text
         .as_ref()
-        .and_then(|prose| prose.get("text"))
-        .and_then(serde_json::Value::as_str);
-    let digest = text.map(|text| se_types::hex_lower(&Sha256::digest(text.as_bytes())));
+        .map(|text| se_types::hex_lower(&Sha256::digest(text.as_bytes())));
     let request = PublishTurnRequest {
         idempotency_key: "agent-import".parse()?,
         target_agent_id: Some(agent.clone()),
@@ -469,7 +468,7 @@ fn published_turn(
             deletions: diff.deletions,
             paths: Vec::new(),
         }),
-        decision: None,
+        decision: prose.decision.map(Into::into),
         nesting: nesting.map(|nesting| PublishedNesting {
             parent_session_id: nesting.parent_session,
             nested_agent_id: nesting.nested_agent,
@@ -477,21 +476,16 @@ fn published_turn(
         }),
     };
     request.validate()?;
+    publish_turn::check_paths(&prose.paths)?;
     let verified = published.omitted_bytes == 0
         && published.content_sha256.is_some()
         && published.content_sha256 == digest;
-    let body = published
-        .prose
-        .map(|prose| serde_json::Value::Object(prose).to_string());
-    if body
-        .as_ref()
-        .is_some_and(|body| body.len() > se_types::SESSION_TURN_MAX_TEXT_BYTES)
-    {
-        return Err(SeError::invalid(
-            "agent bundle history.turns[].published.prose",
-            "at most 1 MiB",
-        ));
+    let body = publish_turn::Prose {
+        decision: request.decision.as_ref(),
+        paths: &prose.paths,
+        text: prose.text.as_deref(),
     }
+    .document()?;
     let keeps_digest = published.content_sha256.is_some() && body.is_some();
     Ok((
         request.recorded(agent, session, keeps_digest, verified)?,

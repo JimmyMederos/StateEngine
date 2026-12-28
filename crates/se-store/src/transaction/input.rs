@@ -97,6 +97,8 @@ pub(super) fn maintenance_only<T>(body: &EventBody<T>) -> bool {
         | LegacyRetained { .. } => false,
     }
 }
+/// Most events an ordinary operation commits.
+pub(super) const BATCH_MAX_EVENTS: usize = 64;
 /// Most events and materialized bytes this batch may hold. Only an agent
 /// import, whose whole history must commit together, has the larger ones.
 pub(super) fn batch_limits(batch: &AtomicBatch) -> (usize, usize) {
@@ -104,7 +106,7 @@ pub(super) fn batch_limits(batch: &AtomicBatch) -> (usize, usize) {
     if is_transfer(batch) {
         (AGENT_IMPORT_MAX_EVENTS, AGENT_IMPORT_MAX_BYTES)
     } else {
-        (64, 2 * 1024 * 1024)
+        (BATCH_MAX_EVENTS, 2 * 1024 * 1024)
     }
 }
 pub(crate) fn batch_sizes(batch: &AtomicBatch) -> StoreResult<(usize, usize)> {

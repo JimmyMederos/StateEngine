@@ -10,7 +10,7 @@ fn a_moved_agent_only_keeps_its_history_here() -> Check {
     let home = Home::new("left-home")?;
     home.add_harness("mover-acp")?;
     home.json(&["agent", "add", "mover", "--harness", "mover-acp"])?;
-    home.json(&["up"])?;
+    home.up()?;
     home.json(&["launch", "mover", "--detach", "--task", "say something"])?;
     let file = home.file("mover.json");
     let relocate = [
@@ -63,7 +63,7 @@ fn a_moved_agent_only_keeps_its_history_here() -> Check {
     assert_eq!(home.said("mover")?, said);
 
     refuses_everything(&home)?;
-    home.json(&["down"])?;
+    home.down()?;
     refuses_everything(&home)?;
     // Another copy may still be taken, and it says the agent has moved.
     assert_eq!(
@@ -105,6 +105,16 @@ fn refuses_everything(home: &Home) -> Check {
         &["msg", "send", "mover", "hello"],
         &["captain", "set", "mover"],
         &[
+            "assignment",
+            "write",
+            "--action",
+            "open",
+            "--assignee",
+            "mover",
+            "--body",
+            "more work",
+        ],
+        &[
             "agent",
             "export",
             "mover",
@@ -131,7 +141,13 @@ fn refuses_everything(home: &Home) -> Check {
         "--expect",
         "absent",
     ];
-    assert_eq!(home.refused(&note)?["code"], "state-conflict");
+    let error = home.refused(&note)?;
+    assert_eq!(
+        (&error["code"], &error["committed"]),
+        (&json!("state-conflict"), &json!("no")),
+        "{error}"
+    );
+    assert!(error["message"].to_string().contains("laptop"), "{error}");
     assert!(!Path::new(&other).exists());
     Ok(())
 }
@@ -149,7 +165,7 @@ fn a_moved_external_seat_cannot_be_claimed() -> Check {
         "claude",
         "--external",
     ])?;
-    home.json(&["up"])?;
+    home.up()?;
     let project = home.project.parse()?;
     let file = home.file("visitor.json");
     let relocate = [
@@ -180,7 +196,7 @@ fn a_moved_external_seat_cannot_be_claimed() -> Check {
 fn a_move_refuses_a_copy_that_is_out_of_date() -> Check {
     let home = Home::new("stale-home")?;
     home.json(&["agent", "add", "writer", "--provider", "claude"])?;
-    home.json(&["up"])?;
+    home.up()?;
     let through = home.json(&["agent", "export", "writer"])?["through"].clone();
     home.json(&[
         "working-state",
@@ -208,6 +224,11 @@ fn a_move_refuses_a_copy_that_is_out_of_date() -> Check {
         return Err("a stale copy closed the agent".into());
     };
     assert_eq!(refused.code(), se_types::Code::StateConflict, "{refused}");
+    assert_eq!(
+        refused.body.committed(),
+        se_types::ErrorCommitted::No,
+        "{refused}"
+    );
     let Err(refused) = ask("bare", &Value::Null) else {
         return Err("a move without a copy closed the agent".into());
     };
@@ -221,7 +242,166 @@ fn a_move_refuses_a_copy_that_is_out_of_date() -> Check {
 
     let through = home.json(&["agent", "export", "writer"])?["through"].clone();
     ask("fresh", &through)?;
-    assert_eq!(home.agent("writer")?["moved"]["to"], "laptop");
+    let row = home.agent("writer")?;
+    assert_eq!(row["moved"]["to"], "laptop");
+
+    // Raw requests about the moved agent say as plainly that nothing changed.
+    let note = json!({
+        "text": "late", "expect": 1, "idempotency_key": "late-note",
+    });
+    let mut turn = published("late", 1);
+    for (name, value) in [
+        ("target_agent_id", row["id"].clone()),
+        (
+            "session_id",
+            json!("ses_00000000-0000-7000-8000-000000000001"),
+        ),
+        ("conversation_id", json!("conversation")),
+        ("harness", json!("fixture")),
+        (
+            "model",
+            json!({"provider": "fixture", "model": "fixture-1"}),
+        ),
+        ("vendor_turn_id", json!("late")),
+        ("role", json!("assistant")),
+        ("idempotency_key", json!("late-turn")),
+    ] {
+        turn[name] = value;
+    }
+    let whose = json!({"project": home.project, "agent": "writer"});
+    let project = json!({"project": home.project});
+    for (operation, selections, arguments, key) in [
+        ("working_state.set", whose, note, "late-note"),
+        ("session.publish_turn", project, turn, "late-turn"),
+    ] {
+        let asked = ipc_owner_exchange(
+            &home.home,
+            false,
+            Some(selections),
+            se_host::IpcRequest::Operation(se_host::RawOperation {
+                name: operation.into(),
+                arguments,
+                key: Some(key.parse()?),
+            }),
+        );
+        let Err(refused) = asked else {
+            return Err(format!("{operation} changed a moved agent").into());
+        };
+        assert_eq!(
+            (refused.code(), refused.body.committed()),
+            (se_types::Code::StateConflict, se_types::ErrorCommitted::No),
+            "{operation}: {refused}"
+        );
+        assert!(refused.to_string().contains("laptop"), "{refused}");
+    }
+    Ok(())
+}
+
+/// Protects: a request key belongs to one agent's move. Using it for another
+/// closes neither and writes no file, through a host and without one.
+#[test]
+fn a_move_key_never_answers_for_another_agent() -> Check {
+    let home = Home::new("key-home")?;
+    for name in ["first", "second"] {
+        home.json(&["agent", "add", name, "--provider", "claude"])?;
+    }
+    let file = home.file("first.json");
+    let relocate = |name: &str, file: &str, to: &str| {
+        [
+            "agent",
+            "export",
+            name,
+            "--output",
+            file,
+            "--move-to",
+            to,
+            "--key",
+            "shared",
+        ]
+        .map(str::to_owned)
+    };
+    let asked = relocate("first", &file, "laptop");
+    let asked: Vec<_> = asked.iter().map(String::as_str).collect();
+    let moved = home.json(&asked)?;
+    let other = home.file("second.json");
+    for hosted in [false, true] {
+        if hosted {
+            home.up()?;
+        }
+        for (name, to) in [("second", "laptop"), ("first", "elsewhere")] {
+            let wrong = relocate(name, &other, to);
+            let wrong: Vec<_> = wrong.iter().map(String::as_str).collect();
+            let refused = home.refused(&wrong)?;
+            assert_eq!(
+                (&refused["code"], &refused["committed"]),
+                (&json!("idempotency-key-reused"), &json!("no")),
+                "{refused}"
+            );
+        }
+        assert!(!Path::new(&other).exists());
+        assert!(home.agent("second")?["moved"].is_null());
+        assert_eq!(
+            home.json(&asked)?["commit"]["event_id"],
+            moved["commit"]["event_id"]
+        );
+    }
+    let through = home.json(&["agent", "export", "second"])?["through"].clone();
+    let arguments = json!({
+        "agent": "second", "to": "laptop", "through": through, "idempotency_key": "shared",
+    });
+    let asked = ipc_owner_op(
+        &home.home,
+        Some(&home.project),
+        "agent.move",
+        arguments,
+        Some("shared"),
+    );
+    let Err(refused) = asked else {
+        return Err("another agent's receipt answered for this one".into());
+    };
+    assert_eq!(
+        refused.code(),
+        se_types::Code::IdempotencyKeyReused,
+        "{refused}"
+    );
+    Ok(())
+}
+
+/// Protects: assignments stay behind, so none may be left with an agent that
+/// can no longer settle it.
+#[test]
+fn a_move_waits_for_open_assignments() -> Check {
+    let home = Home::new("work-home")?;
+    home.json(&["agent", "add", "holder", "--provider", "claude"])?;
+    let write = |rest: &[&str]| {
+        let mut args = vec!["assignment", "write", "--body", "words"];
+        args.extend(rest);
+        home.json(&args)
+    };
+    let opened = write(&["--action", "open", "--assignee", "holder"])?;
+    let file = home.file("holder.json");
+    let relocate = [
+        "agent",
+        "export",
+        "holder",
+        "--output",
+        &file,
+        "--move-to",
+        "laptop",
+    ];
+    let held = blocked(&home, &relocate, &file)?;
+    assert!(
+        held["remedy"].to_string().contains("se assignment"),
+        "{held}"
+    );
+    write(&[
+        "--action",
+        "done",
+        "--assignment",
+        &text(&opened["assignment"]),
+    ])?;
+    home.json(&relocate)?;
+    assert_eq!(home.agent("holder")?["moved"]["to"], "laptop");
     Ok(())
 }
 
@@ -233,10 +413,16 @@ fn an_export_never_replaces_a_file() -> Check {
     home.json(&["agent", "add", "keeper", "--provider", "claude"])?;
     let taken = home.file("taken.json");
     fs::write(&taken, "mine")?;
-    let link = home.file("link.json");
-    std::os::unix::fs::symlink(home.file("nowhere"), &link)?;
     let missing = home.file("no-folder/keeper.json");
-    for path in [&taken, &link, &missing] {
+    let mut unusable = vec![taken.clone()];
+    unusable.extend([missing]);
+    #[cfg(unix)]
+    {
+        let link = home.file("link.json");
+        std::os::unix::fs::symlink(home.file("nowhere"), &link)?;
+        unusable.push(link);
+    }
+    for path in &unusable {
         for extra in [&[][..], &["--move-to", "laptop"]] {
             let mut args = vec!["agent", "export", "keeper", "--output", path];
             args.extend(extra);
@@ -245,17 +431,16 @@ fn an_export_never_replaces_a_file() -> Check {
         }
     }
     assert_eq!(fs::read(&taken)?, b"mine");
-    assert!(
-        fs::symlink_metadata(&link)?.is_symlink() && !Path::new(&home.file("nowhere")).exists()
-    );
+    #[cfg(unix)]
+    assert!(fs::symlink_metadata(home.file("link.json"))?.is_symlink());
+    assert!(!Path::new(&home.file("nowhere")).exists());
     assert!(home.agent("keeper")?["moved"].is_null());
     let missing = home.refused(&["agent", "export", "keeper", "--move-to", "laptop"])?;
     assert_eq!(missing["code"], "usage-missing-argument", "{missing}");
 
     let file = home.file("keeper.json");
     home.json(&["agent", "export", "keeper", "--output", &file])?;
-    let mode = std::os::unix::fs::PermissionsExt::mode(&fs::metadata(&file)?.permissions());
-    assert_eq!(mode & 0o777, 0o600);
+    only_the_owner_reads(&file)?;
 
     home.json(&[
         "agent",
@@ -268,5 +453,32 @@ fn an_export_never_replaces_a_file() -> Check {
     ])?;
     let refused = home.refused(&["agent", "export", "guest"])?;
     assert_eq!(refused["code"], "state-conflict", "{refused}");
+    Ok(())
+}
+
+#[cfg(unix)]
+fn only_the_owner_reads(file: &str) -> Check {
+    let mode = std::os::unix::fs::PermissionsExt::mode(&fs::metadata(file)?.permissions());
+    assert_eq!(mode & 0o777, 0o600);
+    Ok(())
+}
+
+/// One entry, for the file's own owner, and nothing inherited from its folder.
+#[cfg(windows)]
+fn only_the_owner_reads(file: &str) -> Check {
+    let script = format!("(Get-Acl -LiteralPath '{}').Sddl", file.replace('\'', "''"));
+    let asked = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .output()?;
+    let sddl = String::from_utf8(asked.stdout)?;
+    let sddl = sddl.trim();
+    let owner = sddl
+        .strip_prefix("O:")
+        .and_then(|rest| rest.split_once("G:"))
+        .ok_or_else(|| format!("no owner in {sddl}"))?
+        .0;
+    let (_, access) = sddl.split_once("D:P").ok_or("an inherited DACL")?;
+    assert_eq!(access.matches("(").count(), 1, "{sddl}");
+    assert!(access.ends_with(&format!("(A;;FA;;;{owner})")), "{sddl}");
     Ok(())
 }

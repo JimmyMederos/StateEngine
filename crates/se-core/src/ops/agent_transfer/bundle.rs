@@ -154,9 +154,8 @@ pub struct Published {
     pub model: String,
     pub turn: String,
     pub occurred_at_us: i64,
-    /// The chat text, decision and changed paths, as the harness sent them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prose: Option<serde_json::Map<String, Value>>,
+    pub prose: Option<PublishedProse>,
     #[serde(default)]
     pub omitted_bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -167,6 +166,35 @@ pub struct Published {
     pub diff: Option<se_store::published_turn::DiffCounts>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nested: Option<Nested>,
+}
+
+/// The chat text, decision and changed paths a harness sent with a turn.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PublishedProse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<ProseDecision>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProseDecision {
+    pub title: String,
+    #[serde(default)]
+    pub rationale: String,
+    #[serde(default)]
+    pub scope: String,
+}
+impl From<ProseDecision> for crate::ops::publish_turn::PublishedDecision {
+    fn from(decision: ProseDecision) -> Self {
+        Self {
+            title: decision.title,
+            rationale: decision.rationale,
+            scope: decision.scope,
+        }
+    }
 }
 
 /// The conversation a nested turn ran under, by its place in `sessions`.
@@ -201,12 +229,12 @@ pub fn decode(bytes: &[u8]) -> Result<Value> {
             &format!("one JSON object written by `se agent export`; this is not JSON: {error}"),
         )
     })?;
-    check(&value)?;
+    parse(&value)?;
     Ok(value)
 }
 
 /// Bounds and version, for bundles from a file and from a request alike.
-pub fn check(value: &Value) -> Result<()> {
+fn check(value: &Value) -> Result<()> {
     let size = encode(value)?.len();
     if size > MAX_BUNDLE_BYTES {
         return Err(SeError::too_large("agent bundle", MAX_BUNDLE_BYTES, size));
@@ -252,9 +280,11 @@ fn within_depth(value: &Value, left: usize) -> bool {
 /// with list positions left out, and how often it appears.
 pub type Unread = BTreeMap<String, u64>;
 
-/// The typed bundle, once `check` has accepted it, and every field of the
-/// original that the typed one could not hold.
+/// The one reading of a bundle that anything decides on: its bounds and
+/// version hold, every object in it is spelled as one, and each field the
+/// typed bundle could not hold is counted.
 pub fn parse(value: &Value) -> Result<(Bundle, Unread)> {
+    check(value)?;
     let bundle = Bundle::deserialize(value).map_err(|error| {
         SeError::invalid(
             "agent bundle",
@@ -264,13 +294,14 @@ pub fn parse(value: &Value) -> Result<(Bundle, Unread)> {
     let kept = serde_json::to_value(&bundle)
         .map_err(|error| crate::scope::unreadable("agent bundle", &error.to_string()))?;
     let mut unread = Unread::new();
-    unheld(value, &kept, "", &mut unread);
+    unheld(value, &kept, "", &mut unread)?;
     Ok((bundle, unread))
 }
 
 /// Collects what `given` says that `kept` does not. A field spelled out as
-/// null or empty says nothing, so leaving it out loses nothing.
-fn unheld(given: &Value, kept: &Value, path: &str, unread: &mut Unread) {
+/// null or empty says nothing, so leaving it out loses nothing. A list where
+/// the format has named fields is refused: its values have no names to go by.
+fn unheld(given: &Value, kept: &Value, path: &str, unread: &mut Unread) -> Result<()> {
     match (given, kept) {
         (Value::Object(given), Value::Object(kept)) => {
             for (name, value) in given {
@@ -280,7 +311,7 @@ fn unheld(given: &Value, kept: &Value, path: &str, unread: &mut Unread) {
                     format!("{path}.{name}")
                 };
                 match kept.get(name) {
-                    Some(kept) => unheld(value, kept, &path, unread),
+                    Some(kept) => unheld(value, kept, &path, unread)?,
                     None if says_nothing(value) => {}
                     None => *unread.entry(path).or_default() += 1,
                 }
@@ -289,12 +320,22 @@ fn unheld(given: &Value, kept: &Value, path: &str, unread: &mut Unread) {
         (Value::Array(given), Value::Array(kept)) => {
             let path = format!("{path}[]");
             for (given, kept) in given.iter().zip(kept) {
-                unheld(given, kept, &path, unread);
+                unheld(given, kept, &path, unread)?;
             }
+        }
+        (Value::Array(_), Value::Object(_)) => {
+            return Err(SeError::invalid(
+                &format!(
+                    "agent bundle {}",
+                    se_types::terminal::preview_line(path, 256, "…")
+                ),
+                "an object with named fields, not a list",
+            ));
         }
         // Both sides hold the same scalar: the typed bundle was read from it.
         _ => {}
     }
+    Ok(())
 }
 
 fn says_nothing(value: &Value) -> bool {

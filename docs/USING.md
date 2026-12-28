@@ -482,8 +482,8 @@ are not shipped.
   `se agent import FILE` inside the project it should join. Add `--name` if that name is
   taken, or `--profile` to choose another permission profile. The import tells you what it
   could not keep and what that home still needs, such as a harness to set up.
-  To make sure the agent only runs in one place, stop it and export with
-  `--move-to HOME`, where HOME is any label you choose. It then refuses to launch or change
+  To make sure the agent only runs in one place, stop it, settle its open assignments, and
+  export with `--move-to HOME`, where HOME is any label you choose. It then refuses to launch or change
   here, and `se agent show` says where it went. Its history stays readable. Messages,
   assignments, sign-ins and the provider's own conversations are not in the file, so its
   first launch in the new home starts a fresh conversation.

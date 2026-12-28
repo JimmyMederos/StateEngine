@@ -3,10 +3,15 @@
 use super::*;
 
 /// The first schema with published turns.
-pub(crate) const PUBLISHED_TURNS_SCHEMA: u32 = 18;
+const PUBLISHED_TURNS_SCHEMA: u32 = 18;
+
+/// The first schema whose readers know a moved agent and an operation as long
+/// as a whole imported history.
+pub const AGENT_TRANSFER_SCHEMA: u32 = 24;
 
 /// The newest change to anything an export of `agent` carries: its identity,
-/// settings, grants, note, conversations and turns.
+/// settings, grants, note, conversations and turns, and the erasing of any
+/// turn. The events that erase commit with the request that names them.
 pub(crate) fn last_change(
     c: &Connection,
     info: &StoreInfo,
@@ -14,10 +19,13 @@ pub(crate) fn last_change(
     agent: &[u8],
     scope: &[u8],
 ) -> rusqlite::Result<i64> {
-    let published = if info.schema_version >= PUBLISHED_TURNS_SCHEMA {
-        "(SELECT max(event_seq) FROM published_turns INDEXED BY published_turns_agent_seq WHERE project_id=?1 AND agent_id=?2)"
+    let (published, erased_published) = if info.schema_version >= PUBLISHED_TURNS_SCHEMA {
+        (
+            "(SELECT max(event_seq) FROM published_turns INDEXED BY published_turns_agent_seq WHERE project_id=?1 AND agent_id=?2)",
+            "EXISTS(SELECT 1 FROM published_turns p WHERE p.event_seq=f.event_seq AND p.project_id=?1 AND p.agent_id=?2)",
+        )
     } else {
-        "0"
+        ("0", "0")
     };
     c.query_row(
         &format!(
@@ -28,7 +36,8 @@ pub(crate) fn last_change(
                 coalesce((SELECT max(last_seq) FROM working_state WHERE project_id=?1 AND agent_id=?2),0),
                 coalesce((SELECT max(last_seq) FROM sessions WHERE project_id=?1 AND agent_id=?2),0),
                 coalesce((SELECT max(event_seq) FROM turn_data INDEXED BY turn_data_agent_seq WHERE project_id=?1 AND agent_id=?2),0),
-                coalesce({published},0))"
+                coalesce({published},0),
+                coalesce((SELECT max(x.requested_seq) FROM erased_fields f JOIN erasures x ON x.erasure_id=f.erasure_id WHERE EXISTS(SELECT 1 FROM turn_data t WHERE t.event_seq=f.event_seq AND t.project_id=?1 AND t.agent_id=?2) OR {erased_published}),0))"
         ),
         rusqlite::params![project, agent, scope],
         |row| row.get(0),
@@ -65,7 +74,7 @@ impl SqliteSnapshot {
     /// Where and when a moved agent went; `None` while it is active or when it
     /// was a temporary agent that retired.
     pub(super) fn read_agent_move(&self, agent: &AgentId) -> StoreResult<Option<AgentMove>> {
-        if self.info.schema_version < 17 {
+        if self.info.schema_version < AGENT_TRANSFER_SCHEMA {
             return Ok(None);
         }
         let project = self.project_bytes()?;
@@ -85,14 +94,11 @@ impl SqliteSnapshot {
             return Ok(None);
         };
         let event = load_event(&self.db, closed, &self.info)?;
-        Ok(match event.body {
-            EventBody::AgentMoved { to, .. } => Some(AgentMove {
-                to,
-                event: event.header.event,
-                recorded_at_us: event.recorded_at_us,
-            }),
-            _ => None,
-        })
+        Ok(event.body.agent_moved().map(|(_, to, _)| AgentMove {
+            to: to.to_owned(),
+            event: event.header.event.clone(),
+            recorded_at_us: event.recorded_at_us,
+        }))
     }
 
     /// Every turn recorded for `agent`, without the provider notices that

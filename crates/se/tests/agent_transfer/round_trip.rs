@@ -29,7 +29,7 @@ fn an_agent_keeps_its_settings_note_and_history_in_another_home() -> Check {
     assert_eq!(second["history"]["turns"], saved["history"]["turns"]);
 
     new.add_harness("porter-acp")?;
-    new.json(&["up"])?;
+    new.up()?;
     new.json(&["launch", "porter", "--detach", "--task", "carry on"])?;
     heard(&new, 6)?;
     new.store_is_sound()?;
@@ -63,7 +63,7 @@ fn work(old: &Home) -> Fallible<Value> {
         "Carries work between homes",
         "--can-create",
     ])?;
-    old.json(&["up"])?;
+    old.up()?;
     old.json(&["launch", "porter", "--detach", "--task", "first question"])?;
     heard(old, 2)?;
     let row = old.agent("porter")?;
@@ -229,7 +229,7 @@ fn a_full_bundle_passes_through_a_running_host_unchanged() -> Check {
     let file = save(&home, "full.json", &full)?;
     let size = fs::metadata(&file)?.len();
     assert!((900_000..=960 * 1024).contains(&size), "{size}");
-    home.json(&["up"])?;
+    home.up()?;
     let imported = home.json(&["agent", "import", &file])?;
     assert_eq!(
         (&imported["turns"], &imported["sessions"]),

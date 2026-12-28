@@ -3,11 +3,11 @@
 //! home cannot keep is named in the output, never dropped unseen.
 use super::{
     AgentImport, AgentImportOutput, ImportOutcome, ImportSource, OmittedTurns, UnsupportedField,
-    admit,
+    admit, argument,
     bundle::{self, Bundle, Note, Settings, Unread},
-    conflict,
     export::permission,
     recreate::{Recreated, recorded_time},
+    require_schema,
 };
 use crate::{
     commit::{Cx, OpStep},
@@ -26,8 +26,11 @@ use se_types::{AgentId, Detail, IdempotencyKey, Read, Result, SeError, details, 
 use sha2::{Digest, Sha256};
 
 const OP: &str = se_store::import::AGENT_IMPORT_OPERATION;
-/// Distinct fields named one by one; the rest share a last entry.
+/// Things not kept that are named one by one; the rest share a last entry, so
+/// the reply to a committed import always fits one message.
 const MAX_UNSUPPORTED: usize = 64;
+/// Longest part of each source label the reply repeats.
+const MAX_SOURCE_LABEL: usize = 256;
 
 pub struct AgentImportThen {
     request: IdempotencyKey,
@@ -55,6 +58,7 @@ pub fn plan<R: Snapshot>(
     input.validate()?;
     configuration.validate()?;
     admit(OP, cx)?;
+    require_schema(OP, cx.read)?;
     let digest = Sha256::digest(bundle::encode(&input.bundle)?);
     let intent = serde_json::json!({
         "bundle_sha256": se_types::hex_lower(&digest),
@@ -82,18 +86,18 @@ pub fn plan<R: Snapshot>(
     let mut warnings = Vec::new();
     let profile = profile(&settings, input.profile, configuration, &mut warnings)?;
     if settings.can_create {
-        warnings.push("This agent may create and delegate to other agents, as it could where it came from. Withdraw that with `se config set agent.<agent>.can-create false`.".into());
+        warnings.push(format!("This agent may create and delegate to other agents, as it could where it came from. Withdraw that with `se config set {} false`.", argument(&format!("agent.{}.can-create", settings.name))));
     }
     let agent = kernel.facts()?.agent.clone();
     let recreated = Recreated::new(kernel, &agent, history, cx)?;
-    let mut unsupported = named(unread);
-    unsupported.extend(recreated.skipped);
+    let unsupported = not_kept(unread, recreated.skipped);
+    let label = |value: &str| terminal::preview_line(value, MAX_SOURCE_LABEL, "…");
     let report = Report {
         source: ImportSource {
-            project_id: source.project_id,
-            project: source.project,
-            agent_id: source.agent_id,
-            exported_at: source.exported_at,
+            project_id: label(&source.project_id),
+            project: label(&source.project),
+            agent_id: label(&source.agent_id),
+            exported_at: label(&source.exported_at),
         },
         can_create: settings.can_create,
         sessions: recreated.sessions,
@@ -251,23 +255,17 @@ fn require_free_name<R: Snapshot>(name: &str, cx: &mut Cx<'_, R>) -> Result<()> 
         .read
         .name_holder(name)
         .map_err(|error| store_error(&error))?;
-    let holder = match holder {
-        None => return Ok(()),
-        Some(holder) => holder,
-    };
-    Err(conflict(
-        OP,
-        format!(
-            "{} `{name}` already exists in this project ({}); nothing was imported",
-            if matches!(holder, Actor::Agent(_)) {
-                "an agent named"
-            } else {
-                "a person named"
-            },
-            holder.wire()
-        ),
-        "Import it under another name with --name <name>, or use the existing agent.".into(),
-    ))
+    match holder {
+        None => Ok(()),
+        Some(holder) => {
+            let project = scope::project(cx.admission)?;
+            Err(
+                crate::store_error::principal_name_conflict(&project, name, &holder).advise(
+                    "Import it under another name with --name <name>, or use the existing agent.",
+                ),
+            )
+        }
+    }
 }
 
 fn owner<R: Snapshot>(cx: &mut Cx<'_, R>) -> Result<se_types::HumanId> {
@@ -353,7 +351,8 @@ fn profile(
     let selected = settings.harness.as_deref().unwrap_or(provider.id());
     if crate::harness_selection::resolve(configuration, None, Some(selected)).is_err() {
         warnings.push(format!(
-            "The harness `{selected}` is not set up in this home. Set it up with `se harness add`, or choose another with `se agent configure <agent> --harness <harness>`, before launching this agent."
+            "The harness `{selected}` is not set up in this home. Set it up with `se harness add`, or choose another with `se agent configure {} --harness <harness>`, before launching this agent.",
+            argument(&settings.name)
         ));
     }
     let explicit = chosen.is_some();
@@ -375,7 +374,8 @@ fn profile(
         // launch refuses a profile this home does not define.
         Err(_) => {
             warnings.push(format!(
-                "The permission profile `{named_profile}` is not defined in this home. Choose one that is with `se agent configure <agent> --profile <profile>` before launching this agent."
+                "The permission profile `{named_profile}` is not defined in this home. Choose one that is with `se agent configure {} --profile <profile>` before launching this agent.",
+                argument(&settings.name)
             ));
             PermissionProfile::ReadOnly
         }
@@ -392,31 +392,28 @@ fn profile(
     })
 }
 
-/// Fields this version could not read, named for the output. Names come from
-/// the file, so they are cut and made safe to print.
-fn named(unread: Unread) -> Vec<UnsupportedField> {
-    const REASON: &str = "this version of StateEngine does not know this field";
-    let mut rest = 0_u64;
-    let mut fields = Vec::new();
-    for (path, count) in unread {
-        if fields.len() == MAX_UNSUPPORTED {
-            rest = rest.saturating_add(count);
-            continue;
-        }
-        fields.push(UnsupportedField {
+/// Everything in the bundle that was not kept, for the output: fields this
+/// version does not know, then `skipped` conversations and turns. Names come
+/// from the file, so they are cut and made safe to print.
+fn not_kept(unread: Unread, skipped: Vec<UnsupportedField>) -> Vec<UnsupportedField> {
+    let mut all = unread
+        .into_iter()
+        .map(|(path, count)| UnsupportedField {
             path: terminal::preview_line(&path, 256, "…"),
-            reason: REASON.into(),
+            reason: "this version of StateEngine does not know this field".into(),
             count,
-        });
-    }
+        })
+        .chain(skipped);
+    let mut listed: Vec<_> = all.by_ref().take(MAX_UNSUPPORTED).collect();
+    let rest = all.fold(0_u64, |rest, field| rest.saturating_add(field.count));
     if rest > 0 {
-        fields.push(UnsupportedField {
-            path: "(more fields)".into(),
-            reason: REASON.into(),
+        listed.push(UnsupportedField {
+            path: "(more)".into(),
+            reason: "only the first 64 are named".into(),
             count: rest,
         });
     }
-    fields
+    listed
 }
 
 pub fn committed<R: Snapshot>(

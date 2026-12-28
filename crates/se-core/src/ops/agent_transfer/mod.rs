@@ -13,7 +13,7 @@ pub use import::{AgentImportThen, committed as import_committed, plan as plan_im
 pub use relocate::{
     AgentMoveThen, already_moved, committed as move_committed, plan as plan_move, require_movable,
 };
-pub(crate) use relocate::{closed_refusal, refuse_moved};
+pub(crate) use relocate::{closed_refusal, refuse_moved, refuse_moved_write};
 
 use super::inputs::{Validate, bounded, name};
 use schemars::JsonSchema;
@@ -93,14 +93,13 @@ pub struct AgentImport {
 }
 impl AgentImport {
     /// The named permission profile this import would save, which decides
-    /// whether the Owner must confirm it at a terminal.
-    pub fn saved_profile(&self) -> Option<&str> {
-        self.profile.as_deref().or_else(|| {
-            self.bundle
-                .get("agent")
-                .and_then(|agent| agent.get("profile"))
-                .and_then(Value::as_str)
-        })
+    /// whether the Owner must confirm it at a terminal. It is read the one way
+    /// the import itself reads it, so the two cannot disagree.
+    pub fn saved_profile(&self) -> Result<String> {
+        match &self.profile {
+            Some(profile) => Ok(profile.clone()),
+            None => Ok(bundle::parse(&self.bundle)?.0.agent.profile),
+        }
     }
 }
 impl Validate for AgentImport {
@@ -115,7 +114,7 @@ impl Validate for AgentImport {
             // The command that names a file has yet to read the bundle from it.
             return Ok(());
         }
-        bundle::check(&self.bundle)
+        bundle::parse(&self.bundle).map(|_| ())
     }
 }
 
@@ -259,6 +258,19 @@ fn admit<R: se_store::Snapshot>(op: &str, cx: &mut crate::commit::Cx<'_, R>) -> 
     Ok(())
 }
 
+/// Refuses `op` in a store older versions of StateEngine still open: they
+/// could not read what it writes.
+fn require_schema<R: se_store::Snapshot>(op: &str, read: &R) -> Result<()> {
+    if read.info().schema_version >= se_store::AGENT_TRANSFER_SCHEMA {
+        return Ok(());
+    }
+    Err(conflict(
+        op,
+        "this home's store is from an earlier version of StateEngine".into(),
+        "Run `se up` once to upgrade it, then retry.".into(),
+    ))
+}
+
 /// A refusal that names what is in the way; nothing was written.
 fn conflict(op: &str, reason: String, next_step: String) -> SeError {
     SeError::new(se_types::Detail::StateConflict(
@@ -269,6 +281,16 @@ fn conflict(op: &str, reason: String, next_step: String) -> SeError {
         },
     ))
     .with_committed(se_types::ErrorCommitted::No)
+}
+
+/// An agent's registered name as one argument of a command to paste. Names
+/// hold no character that needs more than quotes.
+pub fn argument(name: &str) -> String {
+    if name.contains(' ') {
+        format!("\"{name}\"")
+    } else {
+        name.into()
+    }
 }
 
 /// `count` of a thing, spelled for a person.
