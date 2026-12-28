@@ -329,9 +329,10 @@ fn verify_idle_before_stop_commit(
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
-    use crate::process::live_work::tests::Fixture;
     use crate::process::owned::{LifecycleMetadata, SessionPhase};
-    use crate::runtime::test_support::{bound, coordinator_options, prepared_host, release_host};
+    use crate::runtime::test_support::{
+        Fixture, bound, coordinator_options, prepared_host, release_host,
+    };
     use se_store::Snapshot;
     use se_types::{LifecycleId, Named, Read, SeError};
 
