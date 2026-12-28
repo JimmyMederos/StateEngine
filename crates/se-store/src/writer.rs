@@ -59,6 +59,7 @@ enum Command {
     Erase(Box<erase::EraseRequest>),
     Flush(Instant, Reply<FlushReport>),
     Drain(Instant),
+    Displaced(Instant),
     Recover,
 }
 /// Submission diagnostics belong to each completion's receipt, with no second stream.
@@ -271,6 +272,7 @@ pub(crate) fn start(
             ));
         }
     }
+    connection::explicit_checkpoints(&host.engine.db)?;
     host.lease = Some(lease.clone());
     // Three reserved control slots: one flush, one coalesced recovery request,
     // and the unique owner's drain. Regular submissions remain bounded by queue_requests.
@@ -300,8 +302,7 @@ pub(crate) fn start(
     };
     let context = host.context.clone();
     let checkpoint = checkpoint_task::CheckpointTask::spawn(
-        host.reader.path.clone(),
-        host.reader.timeout,
+        host.reader.clone(),
         context.clone(),
         lease.clone(),
         host.engine.checkpoints.gate.clone(),
@@ -316,8 +317,20 @@ pub(crate) fn start(
         thread: Some(thread),
     })
 }
+impl SqliteHost {
+    /// Close just the retained SQLite connection returned by drain_displaced.
+    /// The displaced home is unavailable for checkpoint or backup publication.
+    pub fn close_displaced(self) -> StoreResult<()> {
+        self.engine.db.close().map_err(|(_, error)| sql(error))
+    }
+}
+
 impl SqliteWriter {
     fn seal(&self, deadline: Duration) -> StoreResult<()> {
+        self.seal_command(Command::Drain(Instant::now() + deadline))
+    }
+
+    fn seal_command(&self, command: Command) -> StoreResult<()> {
         let mut s = self
             .client
             .shared
@@ -331,15 +344,12 @@ impl SqliteWriter {
             ));
         }
         s.lifecycle = Lifecycle::Closed;
-        self.client
-            .sender
-            .try_send(Command::Drain(Instant::now() + deadline))
-            .map_err(|_| {
-                fail(
-                    StoreErrorCode::WriterClosed,
-                    "writer drain receiver is gone",
-                )
-            })
+        self.client.sender.try_send(command).map_err(|_| {
+            fail(
+                StoreErrorCode::WriterClosed,
+                "writer drain receiver is gone",
+            )
+        })
     }
 }
 impl Drop for SqliteWriter {
@@ -381,9 +391,21 @@ impl WriterOwner for SqliteWriter {
         s.flush = true;
         Ok(wait)
     }
-    fn drain(mut self, deadline: Duration) -> Self::Drain {
+    fn drain(self, deadline: Duration) -> Self::Drain {
+        self.join(Command::Drain(Instant::now() + deadline))
+    }
+}
+
+impl SqliteWriter {
+    /// Join accepted writes after loss of the original state directory. No
+    /// reopen, checkpoint or lookup of the database by its former name.
+    pub fn drain_displaced(self, deadline: Duration) -> Completion<DrainedHost<SqliteHost>> {
+        self.join(Command::Displaced(Instant::now() + deadline))
+    }
+
+    fn join(mut self, command: Command) -> Completion<DrainedHost<SqliteHost>> {
         let (reply, wait) = completion::channel();
-        if let Err(e) = self.seal(deadline) {
+        if let Err(e) = self.seal_command(command) {
             reply.send(Err(e));
             return wait;
         }
@@ -450,7 +472,15 @@ fn flush(
             error
         })?
         .head;
-    Ok(FlushReport {
+    Ok(flush_report(host, status, through))
+}
+
+fn flush_report(
+    host: &SqliteHost,
+    status: &checkpoint_task::Status,
+    through: Option<StorePosition>,
+) -> FlushReport {
+    FlushReport {
         maintenance_pending: host.engine.maintenance.is_some()
             || host.engine.poisoned
             || host.engine.checkpoint_pending()
@@ -466,7 +496,7 @@ fn flush(
         through,
         pending_requests: 0,
         indeterminate: host.engine.indeterminate(),
-    })
+    }
 }
 // Idle checkpoint maintenance runs in the background checkpoint task; the
 // writer blocks on its ordinary channel and performs no periodic SQLite reads.
@@ -535,13 +565,25 @@ fn run(
                     .flush = false;
                 reply.send(result);
             }
-            Command::Drain(deadline) => {
+            Command::Displaced(deadline) | Command::Drain(deadline) => {
+                // SQLite's last close can otherwise unlink WAL sidecars by name
+                // in the replacement directory. Leave the original WAL intact.
+                connection::explicit_checkpoints(&host.engine.db)?;
                 // The report reads the task status, so the task must be dead
                 // first: no tick can then move Pending between the writer's
                 // final checkpoint and the read. A missed deadline returns an
                 // error instead of a host with a live maintenance connection.
                 checkpoint.join(deadline)?;
-                let report = flush(&mut host, deadline, &*lease, &status)?;
+                let report = if matches!(command, Command::Displaced(_))
+                    || !lease
+                        .checkpoint_allowed()
+                        .map_err(|e| fail(StoreErrorCode::Unreadable, e.to_string()))?
+                {
+                    let through = connection::info(&host.engine.db)?.head;
+                    flush_report(&host, &status, through)
+                } else {
+                    flush(&mut host, deadline, &*lease, &status)?
+                };
                 return Ok(DrainedHost { host, report });
             }
         }

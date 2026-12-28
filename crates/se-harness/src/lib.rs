@@ -59,7 +59,8 @@ pub use process_io::UnixProviderIo;
 pub use process_io::WindowsProviderIo;
 #[cfg(feature = "listener")]
 pub use se_local_socket::{
-    PeerProcess as LocalSocketPeer, identity::ObjectId as LocalSocketId,
+    PeerProcess as LocalSocketPeer,
+    identity::{DirectoryPin as SocketDirectory, ObjectId as LocalSocketId},
     probe_peer_identity as probe_local_socket_peer,
 };
 pub use session::*;

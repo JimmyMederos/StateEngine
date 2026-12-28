@@ -50,6 +50,10 @@ name = "host_e3"
 harness = false
 
 [[test]]
+name = "home_loss"
+harness = false
+
+[[test]]
 name = "codex_host_kill_survival"
 harness = false
 

@@ -7,11 +7,11 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+se-native-path = { path = "../se-native-path" }
 se-proc = { path = "../se-proc" }
 tokio = { workspace = true, features = ["net"] }
 
 [target.'cfg(windows)'.dependencies]
-se-native-path = { path = "../se-native-path" }
 tokio = { workspace = true, features = ["rt", "io-util", "macros", "sync"] }
 uds_windows = "1.2.1"
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_System_SystemServices"] }

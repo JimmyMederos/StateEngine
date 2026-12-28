@@ -13,6 +13,17 @@ pub const MIN_SCHEMA: u32 = 1;
 /// once it reaches this size, so the trim after a restart frees only
 /// the overshoot and the file stays clear of the 64 MiB backup and cutoff limit.
 pub const WAL_KEEP_BYTES: u64 = 48 * 1024 * 1024;
+/// The writer owns explicit checkpoints. SQLite's implicit last-close
+/// checkpoint can otherwise unlink sidecars using a displaced pathname.
+pub(crate) fn explicit_checkpoints(db: &Connection) -> StoreResult<()> {
+    db.set_db_config(
+        rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+        true,
+    )
+    .map_err(sql)?;
+    Ok(())
+}
+
 pub fn connect(path: &Path, writable: bool, timeout: Duration) -> StoreResult<Connection> {
     connect_checked(path, writable, timeout, |_| Ok(()))
 }

@@ -28,6 +28,49 @@ pub enum DirectoryRemoval {
     NotEmpty,
 }
 
+impl super::NativeStateFiles {
+    /// Acquire mutation custody only for the very object read back through
+    /// this retained state root. A home swap cannot authorize a new pin.
+    pub fn owned_file(&self, path: &Path) -> Result<Option<OwnedFile>> {
+        self.check(path)?;
+        let Some(owned) = OwnedFile::open(path)? else {
+            self.check(path)?;
+            return Ok(None);
+        };
+        let held = self
+            .readback(path)?
+            .ok_or_else(|| changed("state file disappeared", path))?;
+        if self.directory.identity(&held, path)? != self.directory.identity(owned.0.file(), path)? {
+            return Err(changed("state file changed during acquisition", path));
+        }
+        Ok(Some(owned))
+    }
+
+    /// Retain a private subdirectory and verify it against the original
+    /// root's handle-relative walk before any child can be used.
+    pub fn child_directory(&self, path: &Path) -> Result<Option<Self>> {
+        self.check(path)?;
+        let held = match self.directory.held(path, self.root()) {
+            Ok(file) => file,
+            Err(error) if absent(&error) => {
+                self.check(path)?;
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        let child = Self::open(path)?;
+        let identity = |file: &File| {
+            crate::observe_file_revision_for(file, true)
+                .map_err(|e| io_error("compare private directory", path, e))
+        };
+        if !identity(&held)?.same_object(&identity(&child.directory.file)?) {
+            return Err(changed("private directory changed", path));
+        }
+        self.check(path)?;
+        Ok(Some(child))
+    }
+}
+
 impl OwnedFile {
     /// Internal native handoff only: revalidate the original object and deny
     /// concurrent writes for the lifetime of the returned custody handle.

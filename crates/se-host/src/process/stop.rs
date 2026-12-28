@@ -150,6 +150,14 @@ impl LaunchCoordinator {
         // binding durably before any interruption, even with an empty inbox;
         // failed native closure must never reopen external admission.
         self.revoke_credentials(work, deadline).await?;
+        self.stop_owned(work, deadline).await
+    }
+
+    pub(super) async fn stop_owned(
+        &self,
+        work: &mut Work,
+        deadline: &Deadline,
+    ) -> Result<se_proc::StopWitness> {
         if let Some(witness) = self.graceful_stop(work, deadline).await? {
             return Ok(witness);
         }
@@ -159,6 +167,13 @@ impl LaunchCoordinator {
         let owner = work.process.clone().ok_or_else(|| {
             se_core::scope::unreadable("forced stop", "owned native reference is absent")
         })?;
+        if self.capability_admission.home_lost() {
+            // There is no durable head to mark unproved at the ordinary
+            // force interval. Use the full native shutdown witness window.
+            return self
+                .stop_retained_scope(&owner, deadline, "displaced agent stop")
+                .await;
+        }
         let native = self.native.clone();
         let generation = self.options.epoch.generation;
         let at = deadline.at();

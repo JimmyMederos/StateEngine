@@ -21,6 +21,16 @@ use tokio::{
     task::AbortHandle,
 };
 
+/// Keep registration closed over File. Its descriptor remains stable until
+/// the registration releases ownership.
+#[expect(
+    deprecated,
+    reason = "The reactor exclusively owns this File until AsyncFd drops it; its descriptor cannot change, unlike a generic AsRawFd value. No unsafe registration crosses into se-host."
+)]
+pub(crate) fn register_file(source: File, interest: Interest) -> std::io::Result<AsyncFd<File>> {
+    AsyncFd::with_interest(source, interest)
+}
+
 pub(crate) struct Reactor {
     pub runtime: Handle,
     pub fault: Arc<crate::runtime::tasks::OwnershipFault>,
@@ -69,11 +79,7 @@ impl NativeReactor for Reactor {
             }
         };
         let entered = self.runtime.enter();
-        #[expect(
-            deprecated,
-            reason = "The reactor exclusively owns this File until AsyncFd drops it; its descriptor cannot change, unlike a generic AsRawFd value. No unsafe registration crosses into se-host."
-        )]
-        let fd = AsyncFd::with_interest(source, interest).map_err(|error| ProcError {
+        let fd = register_file(source, interest).map_err(|error| ProcError {
             code: ProcErrorCode::ContainmentUnavailable,
             detail: Box::new(ProcErrorDetail::Input {
                 field: "native reactor".into(),

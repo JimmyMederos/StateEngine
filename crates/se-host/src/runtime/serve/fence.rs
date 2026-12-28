@@ -17,17 +17,14 @@ impl HostServeExit {
         // Waiting for the next request is cancellable; an admitted request owns
         // its execution and reply until completion. Charge that join against the
         // same shutdown budget used by storage drain, rather than renewing it.
-        self.runtime.shutdown_deadline = match shutdown_bound(
-            self.stop.as_deref(),
-            requested_by,
-            &self.runtime.state_directory,
-        ) {
-            Ok(deadline) => Some(deadline),
-            Err(error) => {
-                self.failure.get_or_insert(error);
-                None
-            }
-        };
+        self.runtime.shutdown_deadline =
+            match shutdown_bound(self.stop.as_deref(), requested_by, &self.runtime) {
+                Ok(deadline) => Some(deadline),
+                Err(error) => {
+                    self.failure.get_or_insert(error);
+                    None
+                }
+            };
         shutdown.send_replace(self.runtime.shutdown_deadline.clone());
         // A launch call can itself be waiting for readiness. Request its
         // authorized FULL stop before joining that call, while the writer is
@@ -48,6 +45,9 @@ impl HostServeExit {
                 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                 Ok(Ok(ConnectionEnd::Atlas(Err(error)))) => {
                     self.failure.get_or_insert(error);
+                }
+                Ok(Ok(ConnectionEnd::Home(Err(error)))) => {
+                    self.runtime.watcher_failures.push(error);
                 }
                 Ok(Ok(ConnectionEnd::CatchUp(Err(error)))) => self.runtime.failed_connection(error),
                 Err(error) => {
@@ -107,4 +107,46 @@ pub(super) async fn refuse_stop(
         },
     };
     stop.reply(&reply, deadline).await
+}
+
+#[cfg(test)]
+#[test]
+fn watcher_custody_survives_an_earlier_shutdown_failure()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    use crate::runtime::test_support::{Fixture, bound, seed, start};
+    use std::error::Error;
+    let fixture = Fixture::new()?;
+    seed(&fixture)?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(async {
+        let mut host = HostedRuntime::prepare(
+            initialize_host_process()?,
+            start(&fixture)?,
+            rt.handle().clone(),
+            &bound()?,
+        )
+        .await?;
+        let listener = host.listen(rt.handle().clone(), &bound()?).await?;
+        let first = SeError::invalid("first diagnostic", "a clean shutdown");
+        let expected = first.to_string();
+        let mut exit = ended(host, listener, Some(first));
+        let mut tasks = JoinSet::new();
+        tasks.spawn(async {
+            let failure = se_core::scope::unreadable("home watcher retirement", "pending")
+                .with_cause(std::io::Error::other("retained watcher"));
+            Ok(ConnectionEnd::Home(Err(failure)))
+        });
+        let (shutdown, _receiver) = watch::channel(None);
+        exit.fence_and_join(tasks, &shutdown, None).await;
+        let report = exit.finish(&bound()?).await;
+        assert_eq!(report.pending.first(), Some(&expected));
+        assert!(report.errors.iter().any(|error| {
+            error
+                .source()
+                .is_some_and(|cause| cause.to_string() == "retained watcher")
+        }));
+        Ok(())
+    })
 }

@@ -72,13 +72,32 @@ impl Engine {
     }
     /// Replace the failed connection with a fresh, configured one; a host
     /// writer's also answers the erasure triggers from its permit again.
-    fn reconnect(&mut self, path: &Path, timeout: Duration) -> StoreResult<()> {
+    fn reconnect(
+        &mut self,
+        path: &Path,
+        timeout: Duration,
+        lease: &dyn RuntimeLease,
+    ) -> StoreResult<()> {
         let next = connection::open(
             path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
                 | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW
                 | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
+        if self.identity.mode == LeaseMode::Host {
+            connection::explicit_checkpoints(&next)?;
+            if !lease
+                .checkpoint_allowed()
+                .map_err(|e| fail(StoreErrorCode::Unreadable, e.to_string()))?
+            {
+                return Err(fail(
+                    StoreErrorCode::SourceChanged,
+                    "state home changed before writer recovery",
+                ));
+            }
+            let (store, state) = connection::lease_state(&next)?;
+            connection::validate_lease_state(&store, state, &lease.identity()?, LeaseMode::Host)?;
+        }
         // Opening a handle does not acquire a write lock. Close the failed
         // connection before setting pragmas or attempting journal recovery.
         let old = std::mem::replace(&mut self.db, next);
@@ -110,7 +129,7 @@ impl Engine {
                 "writer reopen has no protected state-file readback",
             ));
         }
-        self.reconnect(path, timeout)?;
+        self.reconnect(path, timeout, lease)?;
         let start = Instant::now();
         let limit = timeout
             .max(Duration::from_millis(100))

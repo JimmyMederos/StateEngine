@@ -37,6 +37,7 @@ enum ConnectionEnd {
     Cancelled,
     Stop(Box<AuthorizedStop>),
     CatchUp(Result<()>),
+    Home(Result<()>),
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     Atlas(Result<()>),
 }
@@ -113,6 +114,8 @@ impl HostedRuntime {
                 &runtime,
             );
         }
+        let monitor = super::live::watch_home(self.lease.clone(), self.blocking_pool(), cancelled);
+        supervisor.spawn(async move { Ok(ConnectionEnd::Home(monitor.await)) });
         let mut timers =
             super::live::Timers::new(idle, activity, self.execution.ownership_fault.clone());
         let mut outcome = loop {
@@ -518,7 +521,7 @@ async fn serve_external_exchange(
 fn shutdown_bound(
     stop: Option<&AuthorizedStop>,
     requested_by: Option<std::time::Instant>,
-    state: &std::path::Path,
+    host: &HostedRuntime,
 ) -> Result<Deadline> {
     let timeout = match (stop, requested_by) {
         (Some(stop), _) => {
@@ -531,7 +534,8 @@ fn shutdown_bound(
         (None, Some(at)) => at
             .saturating_duration_since(std::time::Instant::now())
             .max(std::time::Duration::from_micros(1)),
-        (None, None) => crate::lifecycle_bound::shutdown_timeout(state),
+        (None, None) if host.lease.home_lost() => CALL_TIMEOUT,
+        (None, None) => crate::lifecycle_bound::shutdown_timeout(&host.state_directory),
     };
     crate::lifecycle_bound::deadline(timeout)
 }
