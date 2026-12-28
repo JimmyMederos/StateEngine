@@ -431,11 +431,18 @@ fn replay_continuation_and_unreadable_receipt_preserve_honest_committed() -> Che
     let _ = run_json_ok(&mut rename_unknown)?;
 
     let db = rusqlite::Connection::open(home.join("state.db"))?;
-    // Corrupt the messages projection kind while leaving the MessageDismissed
-    // operation receipt intact so operation_receipt returns Read::Present and
-    // the subsequent replay continuation inside message_mark::plan fails.
-    db.execute("UPDATE messages SET message_kind = 'corrupted-kind'", [])?;
-    db.execute_batch("DROP TRIGGER IF EXISTS operation_events_no_delete;")?;
+    // Set an unformattable negative recorded_at_us on the MessageDismissed
+    // event while keeping its operation receipt intact so operation_receipt
+    // returns Read::Present and message_mark::committed fails on timestamp
+    // formatting inside planning (upgrading to committed: yes).
+    db.execute_batch(
+        "DROP TRIGGER IF EXISTS events_no_update; DROP TRIGGER IF EXISTS operation_events_no_delete;",
+    )?;
+    let updated = db.execute(
+        "UPDATE events SET recorded_at_us = -1 WHERE seq IN (SELECT oe.event_seq FROM operations o JOIN operation_events oe ON oe.operation_id = o.operation_id WHERE o.request_key LIKE 'message.mark.%')",
+        [],
+    )?;
+    assert_eq!(updated, 1, "expected exactly one MessageDismissed event");
     db.execute(
         "DELETE FROM operation_events WHERE operation_id IN (SELECT operation_id FROM operations WHERE request_key = 'k-replay-unknown')",
         [],
