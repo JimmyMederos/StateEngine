@@ -32,7 +32,7 @@ fn a_moved_agent_only_keeps_its_history_here() -> Check {
     );
     assert!(home.agent("mover")?["moved"].is_null());
     // Both the initial agent from `se init` and the live mover count.
-    assert_eq!(lasting(&home)?, json!(2));
+    assert_counts(&home, 1, 2)?;
 
     home.json(&["stop", "mover"])?;
     let said = home.said("mover")?;
@@ -45,7 +45,7 @@ fn a_moved_agent_only_keeps_its_history_here() -> Check {
     assert_eq!(moved["export"]["turns"], said.len());
     let written = fs::read(&file)?;
     // Only the initial agent still counts here.
-    assert_eq!(lasting(&home)?, json!(1));
+    assert_counts(&home, 0, 1)?;
 
     // The same request again reports the same move and writes nothing.
     let again = home.json(&relocate)?;
@@ -57,6 +57,7 @@ fn a_moved_agent_only_keeps_its_history_here() -> Check {
     assert_eq!(fs::read(&file)?, written);
 
     let row = home.agent("mover")?;
+    assert_eq!(row["session"]["process_state"]["value"], "exited", "{row}");
     assert_eq!(row["moved"]["to"], "laptop", "{row}");
     assert_eq!(
         (&row["resume"]["mode"], &row["resume"]["command"]),
@@ -68,6 +69,7 @@ fn a_moved_agent_only_keeps_its_history_here() -> Check {
 
     refuses_everything(&home)?;
     home.down()?;
+    assert_counts(&home, 0, 1)?;
     refuses_everything(&home)?;
     // Another copy may still be taken, and it says the agent has moved.
     assert_eq!(
@@ -85,10 +87,14 @@ fn a_moved_agent_only_keeps_its_history_here() -> Check {
     Ok(())
 }
 
-/// How many lasting agents the project reports in `se status --all`.
-fn lasting(home: &Home) -> Fallible<Value> {
+/// Running and lasting counts must both be known in `se status --all`.
+fn assert_counts(home: &Home, running: u64, lasting: u64) -> Check {
     let status = home.json(&["status", "--all"])?;
-    Ok(status["projects"]["items"][0]["agents_total"].clone())
+    let project = &status["projects"]["items"][0];
+    assert_eq!(project["agents_total"], lasting, "{project}");
+    assert_eq!(project["agents_running"], running, "{project}");
+    assert_eq!(project["errors"], json!([]), "{project}");
+    Ok(())
 }
 
 /// Refused because the agent is live: nothing written, no file left.

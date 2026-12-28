@@ -4,7 +4,7 @@
   "default_crate_lines": 40000,
   "default_directory_lines": 2000,
   "crates": {
-    "se-host": 80864,
+    "se-host": 80868,
     "se-core": 43135,
     "se-store": 38688,
     "se": 32317,

@@ -295,6 +295,10 @@ fn count_lasting(rows: &Observed) -> u64 {
 fn count_running(rows: Observed, deadline: std::time::Instant, home: &Path) -> Result<u64> {
     let mut running = 0;
     for (mut row, plan) in rows {
+        // A moved agent's last process is history, so its liveness is never probed.
+        if row.moved.is_some() {
+            continue;
+        }
         observe_agent(
             plan.with_command_home(home, crate::state_files::machine_identity_in),
             deadline,
