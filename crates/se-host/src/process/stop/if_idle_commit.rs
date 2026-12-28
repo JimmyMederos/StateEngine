@@ -2,9 +2,9 @@
 //!
 //! Atomically latches conditional stop on in-process harness bindings and re-verifies
 //! live idle state, pending approvals, and pending mail on a fresh store snapshot
-//! immediately before submitting the fenced `StopRequested` CAS batch. Any definitely
-//! uncommitted (`ErrorCommitted::No`) refusal releases the harness latch and leaves
-//! `work.custody.key` untouched so ongoing mail delivery is never disabled.
+//! immediately before submitting the fenced `StopRequested` CAS batch. Any pre-submit
+//! failure or definitely uncommitted (`ErrorCommitted::No`) refusal releases the harness
+//! latch and leaves `work.custody.key` untouched so ongoing mail delivery is never disabled.
 use super::super::{LaunchCoordinator, launch::Work, supervisor::Job};
 use super::outcome::StopOutcomeError;
 use crate::{client::lease::Deadline, harness::binding::LiveIdle};
@@ -14,7 +14,10 @@ use se_core::ops::{
 };
 use se_store::{ProcessIdentityRecord, ProcessState, ProjectionRecord};
 use se_types::{AgentId, ErrorCommitted, IdempotencyKey, ProjectId, Result, SessionId};
-use std::sync::{Arc, atomic::Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 /// Durable `StopRequested` commit coordinates passed to `admit_stop_requested_guarded`.
 pub(in crate::process) struct StopRequestedCommit {
@@ -24,60 +27,46 @@ pub(in crate::process) struct StopRequestedCommit {
     pub stop_key: Option<IdempotencyKey>,
 }
 
-/// Releases a pre-commit conditional-stop latch on early exit or future cancellation
-/// unless explicitly disarmed after `StopRequested` commits or may have committed.
-struct IdleStopLatchGuard {
-    binding: Option<crate::harness::HarnessBinding>,
-    #[cfg(all(test, target_os = "linux"))]
-    armed: bool,
+trait ConditionalLatch {
+    fn release_latch(&self);
 }
 
-impl IdleStopLatchGuard {
-    fn arm(binding: Option<crate::harness::HarnessBinding>) -> Self {
-        #[cfg(all(test, target_os = "linux"))]
-        let armed = binding.is_some();
-        Self {
-            binding,
-            #[cfg(all(test, target_os = "linux"))]
-            armed,
-        }
+impl ConditionalLatch for crate::harness::HarnessBinding {
+    fn release_latch(&self) {
+        self.release_idle_stop_latch();
+    }
+}
+
+/// Releases a pre-commit conditional-stop latch on early exit or future cancellation
+/// unless explicitly disarmed after `StopRequested` commits or may have committed.
+struct IdleStopLatchGuard<L: ConditionalLatch = crate::harness::HarnessBinding> {
+    latch: Option<L>,
+}
+
+impl<L: ConditionalLatch> IdleStopLatchGuard<L> {
+    fn arm(latch: Option<L>) -> Self {
+        Self { latch }
     }
 
     fn disarm(&mut self) {
-        self.binding = None;
-        #[cfg(all(test, target_os = "linux"))]
-        {
-            self.armed = false;
-        }
-    }
-
-    #[cfg(all(test, target_os = "linux"))]
-    fn arm_for_test() -> Self {
-        Self {
-            binding: None,
-            armed: true,
-        }
-    }
-
-    #[cfg(all(test, target_os = "linux"))]
-    fn is_armed(&self) -> bool {
-        self.armed
+        self.latch = None;
     }
 }
 
-impl Drop for IdleStopLatchGuard {
+impl<L: ConditionalLatch> Drop for IdleStopLatchGuard<L> {
     fn drop(&mut self) {
-        if let Some(binding) = self.binding.take() {
-            binding.release_idle_stop_latch();
+        if let Some(latch) = self.latch.take() {
+            latch.release_latch();
         }
     }
 }
 
-fn finish_stop_commit_result<T>(
+fn finish_stop_commit_result<T, L: ConditionalLatch>(
     work: &mut Work,
     stop_key: Option<IdempotencyKey>,
     is_if_idle: bool,
-    latch_guard: &mut IdleStopLatchGuard,
+    submitted: bool,
+    latch_guard: &mut IdleStopLatchGuard<L>,
     commit_result: Result<T>,
 ) -> std::result::Result<(), StopOutcomeError> {
     match commit_result {
@@ -89,8 +78,8 @@ fn finish_stop_commit_result<T>(
             Ok(())
         }
         Err(err) => {
-            if err.committed() != ErrorCommitted::No {
-                // StopRequested may have committed durably before the error;
+            if submitted && err.committed() != ErrorCommitted::No {
+                // Batch was submitted and StopRequested may have committed durably;
                 // retain the conditional latch and custody key consistently.
                 latch_guard.disarm();
                 if let Some(key) = stop_key {
@@ -99,7 +88,7 @@ fn finish_stop_commit_result<T>(
             }
             if is_if_idle
                 && err.code() == se_types::Code::StateConflict
-                && err.committed() == ErrorCommitted::No
+                && (!submitted || err.committed() == ErrorCommitted::No)
             {
                 Err(StopOutcomeError::Precondition(err))
             } else {
@@ -217,6 +206,8 @@ impl LaunchCoordinator {
             Some(job) => self.latch_if_idle_binding(job, work)?,
             None => IdleStopLatchGuard::arm(None),
         };
+        let planned = Arc::new(AtomicBool::new(false));
+        let planned_tx = Arc::clone(&planned);
         let request = resolved_key.clone();
         let guard_job = if_idle_job.cloned();
         let guard_approvals = Arc::clone(&self.approvals);
@@ -241,7 +232,7 @@ impl LaunchCoordinator {
                             &guard_session,
                         )?;
                     }
-                    process_commit::advance(
+                    let batch = process_commit::advance(
                         kernel,
                         process_commit::ProcessChange {
                             request,
@@ -251,7 +242,9 @@ impl LaunchCoordinator {
                             edge: (from, ProcessState::StopRequested),
                         },
                         cx,
-                    )
+                    )?;
+                    planned_tx.store(true, Ordering::Release);
+                    Ok(batch)
                 },
             )
             .await;
@@ -259,6 +252,7 @@ impl LaunchCoordinator {
             work,
             stop_key,
             if_idle_job.is_some(),
+            planned.load(Ordering::Acquire),
             &mut latch_guard,
             commit_result,
         )
@@ -300,11 +294,20 @@ fn verify_idle_before_stop_commit(
             "agent has undelivered mail in flight",
         ));
     }
-    if approvals.has_pending_for_session(project, agent, session)? {
-        return Err(stop_at_work_conflict(
-            Some(session.clone()),
-            "pending approval or form request",
-        ));
+    match approvals.has_pending_for_session(project, agent, session) {
+        Ok(true) => {
+            return Err(stop_at_work_conflict(
+                Some(session.clone()),
+                "pending approval or form request",
+            ));
+        }
+        Ok(false) => {}
+        Err(_) => {
+            return Err(stop_at_work_conflict(
+                Some(session.clone()),
+                "pending approval state is unreadable",
+            ));
+        }
     }
     if let Some(binding) = binding {
         match binding.live_idle() {
@@ -335,6 +338,19 @@ mod tests {
     };
     use se_store::Snapshot;
     use se_types::{LifecycleId, Named, Read, SeError};
+
+    struct TestLatch(Arc<AtomicBool>);
+    impl ConditionalLatch for TestLatch {
+        fn release_latch(&self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+
+    fn armed_test_latch() -> (Arc<AtomicBool>, IdleStopLatchGuard<TestLatch>) {
+        let latched = Arc::new(AtomicBool::new(true));
+        let guard = IdleStopLatchGuard::arm(Some(TestLatch(Arc::clone(&latched))));
+        (latched, guard)
+    }
 
     fn sample_commit_work(f: &Fixture, admission: se_store::Admission) -> Result<Work> {
         let meta = LifecycleMetadata {
@@ -381,35 +397,86 @@ mod tests {
         }
     }
 
-    fn assert_finish_stop_commit_cases(work: &mut Work, key: &IdempotencyKey) {
-        // 3. Pre-commit StateConflict (No) keeps latch armed to release on drop and key unset.
-        let mut guard_no = IdleStopLatchGuard::arm_for_test();
-        let pre = finish_stop_commit_result::<()>(
+    fn assert_real_latch_lifecycle_cases(work: &mut Work, key: &IdempotencyKey) {
+        // 1. Direct Drop cancellation releases the latch.
+        let (cancelled_latch, cancelled_guard) = armed_test_latch();
+        drop(cancelled_guard);
+        assert!(!cancelled_latch.load(Ordering::Acquire));
+
+        // 2. Pre-submit Unknown (submitted = false): releases latch on drop, leaves key unset.
+        work.custody.key = None;
+        let (pre_unknown_latch, mut pre_unknown_guard) = armed_test_latch();
+        let pre_unknown = finish_stop_commit_result::<(), _>(
             work,
             Some(key.clone()),
             true,
-            &mut guard_no,
+            false,
+            &mut pre_unknown_guard,
+            Err(SeError::invalid("read pool", "deadline").with_committed(ErrorCommitted::Unknown)),
+        );
+        drop(pre_unknown_guard);
+        assert!(matches!(pre_unknown, Err(StopOutcomeError::Execution(_))));
+        assert!(!pre_unknown_latch.load(Ordering::Acquire));
+        assert!(work.custody.key.is_none());
+
+        // 3. Post-submit ErrorCommitted::No StateConflict: Precondition, releases latch, key unset.
+        let (no_latch, mut no_guard) = armed_test_latch();
+        let pre = finish_stop_commit_result::<(), _>(
+            work,
+            Some(key.clone()),
+            true,
+            true,
+            &mut no_guard,
             Err(stop_at_work_conflict(
                 Some(work.meta.session.clone()),
                 "late turn",
             )),
         );
+        drop(no_guard);
         assert!(matches!(pre, Err(StopOutcomeError::Precondition(_))));
-        assert!(guard_no.is_armed());
+        assert!(!no_latch.load(Ordering::Acquire));
         assert!(work.custody.key.is_none());
 
-        // 4. Commit-uncertain error (Unknown) disarms latch (retains it) and installs key.
-        let mut guard_unknown = IdleStopLatchGuard::arm_for_test();
-        let post = finish_stop_commit_result::<()>(
+        // 4. Post-submit Unknown (submitted = true): keeps latch set and installs custody key.
+        let (unk_latch, mut unk_guard) = armed_test_latch();
+        let unk = finish_stop_commit_result::<(), _>(
             work,
             Some(key.clone()),
             true,
-            &mut guard_unknown,
+            true,
+            &mut unk_guard,
             Err(SeError::invalid("post-commit", "uncertain")
                 .with_committed(ErrorCommitted::Unknown)),
         );
-        assert!(matches!(post, Err(StopOutcomeError::Execution(_))));
-        assert!(!guard_unknown.is_armed());
+        drop(unk_guard);
+        assert!(matches!(unk, Err(StopOutcomeError::Execution(_))));
+        assert!(unk_latch.load(Ordering::Acquire));
+        assert_eq!(work.custody.key.as_ref(), Some(key));
+
+        // 5. Post-submit Yes (submitted = true): keeps latch set and installs custody key.
+        work.custody.key = None;
+        let (yes_latch, mut yes_guard) = armed_test_latch();
+        let yes = finish_stop_commit_result::<(), _>(
+            work,
+            Some(key.clone()),
+            true,
+            true,
+            &mut yes_guard,
+            Err(SeError::invalid("post-commit", "committed").with_committed(ErrorCommitted::Yes)),
+        );
+        drop(yes_guard);
+        assert!(matches!(yes, Err(StopOutcomeError::Execution(_))));
+        assert!(yes_latch.load(Ordering::Acquire));
+        assert_eq!(work.custody.key.as_ref(), Some(key));
+
+        // 6. Ok(()): disarms guard (latch stays set) and installs custody key.
+        work.custody.key = None;
+        let (ok_latch, mut ok_guard) = armed_test_latch();
+        let ok =
+            finish_stop_commit_result(work, Some(key.clone()), true, true, &mut ok_guard, Ok(()));
+        drop(ok_guard);
+        assert!(ok.is_ok());
+        assert!(ok_latch.load(Ordering::Acquire));
         assert_eq!(work.custody.key.as_ref(), Some(key));
     }
 
@@ -450,7 +517,7 @@ mod tests {
                     .await?;
                 let identity = sample_identity(work);
 
-                // 1. Pre-existing StopRequested refuses if_idle without installing custody key.
+                // Pre-existing StopRequested refuses if_idle without installing custody key.
                 let already_stopping = coordinator
                     .admit_stop_requested_guarded(
                         work,
@@ -472,7 +539,7 @@ mod tests {
                 ));
                 assert!(work.custody.key.is_none());
 
-                // 2. Real commit_fenced refusal (ErrorCommitted::No) leaves custody key unset.
+                // Real commit_fenced refusal leaves custody key unset.
                 assert!(
                     coordinator
                         .admit_stop_requested_guarded(
@@ -491,7 +558,7 @@ mod tests {
                 );
                 assert!(work.custody.key.is_none());
 
-                assert_finish_stop_commit_cases(work, &key);
+                assert_real_latch_lifecycle_cases(work, &key);
             }
             assert!(coordinator.shutdown(&bound()?).await?.complete);
             drop(coordinator);

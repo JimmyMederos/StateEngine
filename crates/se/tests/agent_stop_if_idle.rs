@@ -10,10 +10,6 @@
 //!   seat active; reporting `idle` passes the `if_idle` guard
 #![cfg(target_os = "linux")]
 
-#[allow(
-    dead_code,
-    reason = "shared support/owner_ipc.rs defines helpers reused across multiple integration tests"
-)]
 #[path = "support/owner_ipc.rs"]
 mod owner_ipc;
 
@@ -268,6 +264,7 @@ fn setup_managed_fixture() -> Result<ManagedFixture, Box<dyn std::error::Error>>
         fs::create_dir_all(dir)?;
     }
     let stub = write_gated_acp_stub(&bin, "gated-acp", &gate)?;
+    let plain_stub = write_acp_stub(&bin, "plain-acp", &json!([]), None)?;
     let init = run_se_json(
         root.path(),
         &home,
@@ -290,6 +287,19 @@ fn setup_managed_fixture() -> Result<ManagedFixture, Box<dyn std::error::Error>>
             "gated-acp",
             "--command",
             &stub.display().to_string(),
+        ],
+    )?;
+    let _ = run_se_json(
+        root.path(),
+        &home,
+        &repo,
+        None,
+        &[
+            "harness",
+            "add",
+            "plain-acp",
+            "--command",
+            &plain_stub.display().to_string(),
         ],
     )?;
     let config = home.join("config.toml");

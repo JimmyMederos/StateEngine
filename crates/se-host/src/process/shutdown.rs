@@ -220,6 +220,9 @@ impl LaunchCoordinator {
         let witness = match self.exit_observation(work, deadline).await? {
             se_proc::StopObservation::Complete(witness) => *witness,
             se_proc::StopObservation::Pending { .. } | se_proc::StopObservation::Bounded(_) => {
+                if let Some(binding) = &work.binding {
+                    binding.release_idle_stop_latch();
+                }
                 self.stop_owned(work, deadline).await?
             }
         };

@@ -86,6 +86,25 @@ impl Controls {
 /// Bound finished entries in each class separately by transition sequence so
 /// uncommitted polls can never displace committed stop receipts or exhaust
 /// admission capacity, and a retried key that commits refreshes its FIFO position.
+fn count_active_or_partial(
+    controls: &BTreeMap<String, Arc<Control>>,
+    skip: Option<&Arc<Control>>,
+) -> usize {
+    controls
+        .values()
+        .filter(|c| {
+            skip.is_none_or(|ignored| !Arc::ptr_eq(c, ignored))
+                && c.meta.lock().map_or(true, |m| {
+                    matches!(
+                        m.phase,
+                        ControlPhase::InFlight
+                            | ControlPhase::Finished(ControlOutcome::PartialRetryable)
+                    )
+                })
+        })
+        .count()
+}
+
 fn prune_class(controls: &mut BTreeMap<String, Arc<Control>>, target: ControlOutcome) {
     loop {
         let mut count = 0usize;
@@ -195,12 +214,19 @@ impl LaunchCoordinator {
             let mut meta = control.meta.lock().map_err(|_| {
                 SeError::invalid("process request metadata", "an unpoisoned control slot")
             })?;
-            let retry = matches!(
-                meta.phase,
-                ControlPhase::Finished(
-                    ControlOutcome::PartialRetryable | ControlOutcome::UncommittedPoll
-                )
-            );
+            let retry = match meta.phase {
+                ControlPhase::Finished(ControlOutcome::PartialRetryable) => true,
+                ControlPhase::Finished(ControlOutcome::UncommittedPoll) => {
+                    if count_active_or_partial(&controls, Some(control)) >= MAX_CONTROLS_PER_CLASS {
+                        return Err(SeError::invalid(
+                            "process request capacity",
+                            "finish retained requests before submitting more",
+                        ));
+                    }
+                    true
+                }
+                ControlPhase::InFlight | ControlPhase::Finished(ControlOutcome::Committed) => false,
+            };
             if retry {
                 // Clear under the registry lock: another caller joins this
                 // attempt instead of starting a second cleanup concurrently.
@@ -214,19 +240,7 @@ impl LaunchCoordinator {
             // Only in-flight requests and post-mutation retryable cleanups count
             // toward live admission capacity; finished committed receipts are
             // never evicted to admit new polls.
-            let active_or_partial = controls
-                .values()
-                .filter(|c| {
-                    c.meta.lock().map_or(true, |m| {
-                        matches!(
-                            m.phase,
-                            ControlPhase::InFlight
-                                | ControlPhase::Finished(ControlOutcome::PartialRetryable)
-                        )
-                    })
-                })
-                .count();
-            if active_or_partial >= MAX_CONTROLS_PER_CLASS {
+            if count_active_or_partial(&controls, None) >= MAX_CONTROLS_PER_CLASS {
                 return Err(SeError::invalid(
                     "process request capacity",
                     "finish retained requests before submitting more",
@@ -459,296 +473,351 @@ impl Drop for Attempt {
 }
 
 #[cfg(all(test, target_os = "linux"))]
-#[test]
-fn shutdown_releases_the_caller_but_joins_the_retained_control()
--> crate::runtime::test_support::Check {
-    use crate::runtime::test_support::{bound, coordinator_options, prepared_host, release_host};
+mod tests {
+    use super::*;
+    use crate::runtime::test_support::{
+        Check, bound, coordinator_options, prepared_host, release_host,
+    };
+    use se_core::ops::{StopResult, stop_plan::stop_at_work_conflict};
+    use se_types::{Code, IdempotencyKey};
     use std::sync::atomic::AtomicBool;
     use std::time::Duration;
-    let f = super::live_work::tests::rooted_agent()?;
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    rt.block_on(async {
-        let host = prepared_host(&f, &rt).await?;
-        let coordinator = LaunchCoordinator::open(&host, coordinator_options()?, &bound()?).await?;
-        let deadline = bound()?;
-        let release = Arc::new(tokio::sync::Barrier::new(2));
-        let hold = release.clone();
-        let finished = Arc::new(AtomicBool::new(false));
-        let done = finished.clone();
-        {
-            let request =
-                coordinator.supervise_control("retained".into(), [0; 32], &deadline, move |_| {
-                    let (hold, done) = (hold.clone(), done.clone());
-                    async move {
-                        hold.wait().await;
-                        done.store(true, Ordering::Release);
-                        Err(error("test control", "finished"))
-                    }
-                });
-            tokio::pin!(request);
-            tokio::select! { biased;
-                _ = &mut request => return Err("control was not retained".into()),
-                () = std::future::ready(()) => {}
-            }
-            coordinator.stop_startups(&deadline).await?;
-            let refusal = tokio::time::timeout(Duration::from_secs(1), request)
-                .await?
-                .err()
-                .ok_or("unfinished control reported success")?;
-            assert_eq!(refusal.committed(), ErrorCommitted::Unknown);
-            assert!(!finished.load(Ordering::Acquire));
-        }
-        tokio::time::timeout(Duration::from_secs(1), release.wait()).await?;
-        assert!(coordinator.shutdown(&deadline).await?.complete);
-        assert!(finished.load(Ordering::Acquire));
-        drop(coordinator);
-        release_host(&f, host).await
-    })
-}
 
-#[cfg(all(test, target_os = "linux"))]
-fn sample_stop_output(key: &str, result: &str, complete: bool) -> Result<AnyOutput> {
-    use se_core::ops::StopResult;
-    use se_types::IdempotencyKey;
-    Ok(AnyOutput::from(StopResult {
-        idempotency_key: IdempotencyKey::new(key)?,
-        receipt: "seat-stop/v1".into(),
-        scope: "agent".into(),
-        result: result.into(),
-        complete,
-        event_id: None,
-        target: None,
-        method: None,
-        witness: None,
-        population: None,
-        population_reason: None,
-        ownership_release: None,
-        remaining: None,
-        enumeration: None,
-        remaining_descendants: Vec::new(),
-        capture: None,
-        resume: None,
-        stops: None,
-    }))
-}
+    fn with_coordinator<F, Fut>(body: F) -> Check
+    where
+        F: FnOnce(Arc<LaunchCoordinator>, Deadline) -> Fut,
+        Fut: Future<Output = Check>,
+    {
+        let f = crate::process::live_work::tests::rooted_agent()?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        rt.block_on(async {
+            let host = prepared_host(&f, &rt).await?;
+            let coordinator =
+                LaunchCoordinator::open(&host, coordinator_options()?, &bound()?).await?;
+            let deadline = bound()?;
+            let result = body(Arc::clone(&coordinator), deadline.clone()).await;
+            let drained = coordinator.shutdown(&deadline).await?.complete;
+            drop(coordinator);
+            release_host(&f, host).await?;
+            result?;
+            assert!(drained);
+            Ok(())
+        })
+    }
 
-#[cfg(all(test, target_os = "linux"))]
-#[test]
-fn uncommitted_polls_never_evict_committed_receipts_or_wedge_capacity()
--> crate::runtime::test_support::Check {
-    use crate::runtime::test_support::{bound, coordinator_options, prepared_host, release_host};
-    use se_core::ops::stop_plan::stop_at_work_conflict;
-    use se_types::Code;
-    let f = super::live_work::tests::rooted_agent()?;
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    rt.block_on(async {
-        let host = prepared_host(&f, &rt).await?;
-        let coordinator = LaunchCoordinator::open(&host, coordinator_options()?, &bound()?).await?;
-        let deadline = bound()?;
+    fn sample_stop_output(key: &str, result: &str, complete: bool) -> Result<AnyOutput> {
+        Ok(AnyOutput::from(StopResult {
+            idempotency_key: IdempotencyKey::new(key)?,
+            receipt: "seat-stop/v1".into(),
+            scope: "agent".into(),
+            result: result.into(),
+            complete,
+            event_id: None,
+            target: None,
+            method: None,
+            witness: None,
+            population: None,
+            population_reason: None,
+            ownership_release: None,
+            remaining: None,
+            enumeration: None,
+            remaining_descendants: Vec::new(),
+            capture: None,
+            resume: None,
+            stops: None,
+        }))
+    }
 
-        for idx in 0..128u32 {
-            let key = format!("completed-{idx}");
-            let out = sample_stop_output(&key, "stopped", true)?;
+    async fn retry_retained(
+        coordinator: &LaunchCoordinator,
+        key: &str,
+        intent: [u8; 32],
+        deadline: &Deadline,
+    ) -> Result<AnyOutput> {
+        coordinator
+            .supervise_fenced_classified(key.into(), intent, None, deadline, |_, _| async {
+                Err(error("unused", "runs retained closure or replays receipt"))
+            })
+            .await
+    }
+
+    async fn flood_busy_polls(coordinator: &LaunchCoordinator, count: u32, deadline: &Deadline) {
+        for idx in 0..count {
             let _ = coordinator
-                .supervise_control(key, [1; 32], &deadline, move |_| {
-                    let out = out.clone();
-                    async move { Ok(out) }
-                })
-                .await?;
-        }
-
-        for idx in 0..140u32 {
-            let err = coordinator
-                .supervise_control(format!("refused-{idx}"), [2; 32], &deadline, |_| async {
-                    Err(stop_at_work_conflict(None, "active turn"))
-                })
-                .await
-                .err()
-                .ok_or("busy conditional stop must refuse")?;
-            assert_eq!(err.code(), Code::StateConflict);
-            assert_eq!(err.committed(), ErrorCommitted::No);
-        }
-
-        for idx in 0..140u32 {
-            let key = format!("ext-unwitnessed-{idx}");
-            let out = sample_stop_output(&key, "unwitnessed", false)?;
-            let reply = coordinator
-                .supervise_fenced_classified(key, [3; 32], None, &deadline, move |_, _| {
-                    let out = out.clone();
-                    async move { Ok((out, ControlOutcome::UncommittedPoll)) }
-                })
-                .await?;
-            assert!(matches!(reply, AnyOutput::AgentStop(_)));
-        }
-
-        // All 128 committed receipts must remain retained after 280 fresh-key uncommitted polls.
-        for idx in 0..128u32 {
-            let key = format!("completed-{idx}");
-            let replayed = coordinator
-                .supervise_control(key, [1; 32], &deadline, |_| async {
-                    Err(error("unexpected rerun", "committed receipt was evicted"))
-                })
-                .await?;
-            assert!(matches!(replayed, AnyOutput::AgentStop(_)));
-        }
-
-        assert!(coordinator.shutdown(&deadline).await?.complete);
-        drop(coordinator);
-        release_host(&f, host).await
-    })
-}
-
-#[cfg(all(test, target_os = "linux"))]
-#[test]
-fn post_mutation_unwitnessed_stays_partial_retryable() -> crate::runtime::test_support::Check {
-    use crate::runtime::test_support::{bound, coordinator_options, prepared_host, release_host};
-    use se_core::ops::stop_plan::stop_at_work_conflict;
-    use std::sync::atomic::AtomicBool;
-    assert_eq!(
-        classify_stop_outcome(false, true, false),
-        ControlOutcome::PartialRetryable
-    );
-    assert_eq!(
-        classify_stop_outcome(false, false, false),
-        ControlOutcome::UncommittedPoll
-    );
-    assert_eq!(
-        classify_stop_outcome(true, true, false),
-        ControlOutcome::Committed
-    );
-    let f = super::live_work::tests::rooted_agent()?;
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    rt.block_on(async {
-        let host = prepared_host(&f, &rt).await?;
-        let coordinator = LaunchCoordinator::open(&host, coordinator_options()?, &bound()?).await?;
-        let deadline = bound()?;
-        let post_mut_out = sample_stop_output("post-mut", "unwitnessed", false)?;
-        let retry_uncommitted = Arc::new(AtomicBool::new(false));
-        let flag = retry_uncommitted.clone();
-        let _ = coordinator
-            .supervise_fenced_classified(
-                "post-mut".into(),
-                [9; 32],
-                None,
-                &deadline,
-                move |_, _| {
-                    let out = post_mut_out.clone();
-                    let flag = flag.clone();
-                    async move {
-                        if flag.load(Ordering::Acquire) {
-                            Err(stop_at_work_conflict(None, "transient retry conflict"))
-                        } else {
-                            Ok((out, classify_stop_outcome(false, true, false)))
-                        }
-                    }
-                },
-            )
-            .await?;
-        // A later uncommitted retry must NOT downgrade PartialRetryable back to UncommittedPoll.
-        retry_uncommitted.store(true, Ordering::Release);
-        assert!(
-            coordinator
-                .supervise_fenced_classified("post-mut".into(), [9; 32], None, &deadline, |_, _| {
-                    async move { Err(error("unused", "runs retained closure")) }
-                })
-                .await
-                .is_err()
-        );
-        for idx in 0..140u32 {
-            let _ = coordinator
-                .supervise_control(format!("poll-{idx}"), [8; 32], &deadline, |_| async {
+                .supervise_control(format!("poll-{idx}"), [8; 32], deadline, |_| async {
                     Err(stop_at_work_conflict(None, "busy"))
                 })
                 .await;
         }
-        assert!(
-            coordinator
-                .controls
-                .0
-                .entries
-                .lock()
-                .map_err(|_| "poisoned")?
-                .contains_key("post-mut"),
-            "PartialRetryable entry must remain monotonic and never be evicted by polls"
-        );
-        assert!(coordinator.shutdown(&deadline).await?.complete);
-        drop(coordinator);
-        release_host(&f, host).await
-    })
-}
+    }
 
-#[cfg(all(test, target_os = "linux"))]
-#[test]
-fn retried_commit_refreshes_fifo_eviction_order() -> crate::runtime::test_support::Check {
-    use crate::runtime::test_support::{bound, coordinator_options, prepared_host, release_host};
-    use se_core::ops::stop_plan::stop_at_work_conflict;
-    use std::sync::atomic::AtomicBool;
-    let f = super::live_work::tests::rooted_agent()?;
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    rt.block_on(async {
-        let host = prepared_host(&f, &rt).await?;
-        let coordinator = LaunchCoordinator::open(&host, coordinator_options()?, &bound()?).await?;
-        let deadline = bound()?;
-        let busy = Arc::new(AtomicBool::new(true));
-        let busy_flag = busy.clone();
-        let k_out = sample_stop_output("retry-k", "stopped", true)?;
-        assert!(
-            coordinator
+    #[test]
+    fn shutdown_releases_the_caller_but_joins_the_retained_control() -> Check {
+        let f = crate::process::live_work::tests::rooted_agent()?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        rt.block_on(async {
+            let host = prepared_host(&f, &rt).await?;
+            let coordinator =
+                LaunchCoordinator::open(&host, coordinator_options()?, &bound()?).await?;
+            let deadline = bound()?;
+            let release = Arc::new(tokio::sync::Barrier::new(2));
+            let hold = release.clone();
+            let finished = Arc::new(AtomicBool::new(false));
+            let done = finished.clone();
+            {
+                let request = coordinator.supervise_control(
+                    "retained".into(),
+                    [0; 32],
+                    &deadline,
+                    move |_| {
+                        let (hold, done) = (hold.clone(), done.clone());
+                        async move {
+                            hold.wait().await;
+                            done.store(true, Ordering::Release);
+                            Err(error("test control", "finished"))
+                        }
+                    },
+                );
+                tokio::pin!(request);
+                tokio::select! { biased;
+                    _ = &mut request => return Err("control was not retained".into()),
+                    () = std::future::ready(()) => {}
+                }
+                coordinator.stop_startups(&deadline).await?;
+                let refusal = tokio::time::timeout(Duration::from_secs(1), request)
+                    .await?
+                    .err()
+                    .ok_or("unfinished control reported success")?;
+                assert_eq!(refusal.committed(), ErrorCommitted::Unknown);
+                assert!(!finished.load(Ordering::Acquire));
+            }
+            tokio::time::timeout(Duration::from_secs(1), release.wait()).await?;
+            assert!(coordinator.shutdown(&deadline).await?.complete);
+            assert!(finished.load(Ordering::Acquire));
+            drop(coordinator);
+            release_host(&f, host).await
+        })
+    }
+
+    #[test]
+    fn uncommitted_polls_never_evict_committed_receipts_or_wedge_capacity() -> Check {
+        with_coordinator(|coordinator, deadline| async move {
+            for idx in 0..128u32 {
+                let key = format!("completed-{idx}");
+                let out = sample_stop_output(&key, "stopped", true)?;
+                let _ = coordinator
+                    .supervise_control(key, [1; 32], &deadline, move |_| {
+                        let out = out.clone();
+                        async move { Ok(out) }
+                    })
+                    .await?;
+            }
+            for idx in 0..140u32 {
+                let err = coordinator
+                    .supervise_control(format!("refused-{idx}"), [2; 32], &deadline, |_| async {
+                        Err(stop_at_work_conflict(None, "active turn"))
+                    })
+                    .await
+                    .err()
+                    .ok_or("busy conditional stop must refuse")?;
+                assert_eq!(err.code(), Code::StateConflict);
+                assert_eq!(err.committed(), ErrorCommitted::No);
+            }
+            for idx in 0..140u32 {
+                let key = format!("ext-unwitnessed-{idx}");
+                let out = sample_stop_output(&key, "unwitnessed", false)?;
+                let reply = coordinator
+                    .supervise_fenced_classified(key, [3; 32], None, &deadline, move |_, _| {
+                        let out = out.clone();
+                        async move { Ok((out, ControlOutcome::UncommittedPoll)) }
+                    })
+                    .await?;
+                assert!(matches!(reply, AnyOutput::AgentStop(_)));
+            }
+            // All 128 committed receipts must remain retained after 280 fresh-key uncommitted polls.
+            for idx in 0..128u32 {
+                let key = format!("completed-{idx}");
+                let replayed = coordinator
+                    .supervise_control(key, [1; 32], &deadline, |_| async {
+                        Err(error("unexpected rerun", "committed receipt was evicted"))
+                    })
+                    .await?;
+                assert!(matches!(replayed, AnyOutput::AgentStop(_)));
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn post_mutation_unwitnessed_stays_partial_retryable() -> Check {
+        assert_eq!(
+            classify_stop_outcome(false, true, false),
+            ControlOutcome::PartialRetryable
+        );
+        assert_eq!(
+            classify_stop_outcome(false, false, false),
+            ControlOutcome::UncommittedPoll
+        );
+        assert_eq!(
+            classify_stop_outcome(true, true, false),
+            ControlOutcome::Committed
+        );
+        with_coordinator(|coordinator, deadline| async move {
+            let post_mut_out = sample_stop_output("post-mut", "unwitnessed", false)?;
+            let retry_uncommitted = Arc::new(AtomicBool::new(false));
+            let flag = retry_uncommitted.clone();
+            let _ = coordinator
                 .supervise_fenced_classified(
-                    "retry-k".into(),
-                    [7; 32],
+                    "post-mut".into(),
+                    [9; 32],
                     None,
                     &deadline,
                     move |_, _| {
-                        let busy_flag = busy_flag.clone();
-                        let k_out = k_out.clone();
+                        let (out, flag) = (post_mut_out.clone(), flag.clone());
                         async move {
-                            if busy_flag.load(Ordering::Acquire) {
-                                Err(stop_at_work_conflict(None, "busy"))
+                            if flag.load(Ordering::Acquire) {
+                                Err(stop_at_work_conflict(None, "transient retry conflict"))
                             } else {
-                                Ok((k_out, ControlOutcome::Committed))
+                                Ok((out, classify_stop_outcome(false, true, false)))
                             }
                         }
                     },
                 )
-                .await
-                .is_err()
-        );
-        for idx in 0..128u32 {
-            let key = format!("c-{idx}");
-            let out = sample_stop_output(&key, "stopped", true)?;
-            let _ = coordinator
-                .supervise_control(key, [6; 32], &deadline, move |_| {
-                    let out = out.clone();
-                    async move { Ok(out) }
-                })
                 .await?;
-        }
-        busy.store(false, Ordering::Release);
-        let settled = coordinator
-            .supervise_fenced_classified("retry-k".into(), [7; 32], None, &deadline, |_, _| async {
-                Err(error("unused", "retry runs retained closure"))
-            })
-            .await?;
-        assert!(matches!(settled, AnyOutput::AgentStop(_)));
-        // K's transition refreshed its FIFO sequence, so K stays retained and replays.
-        busy.store(true, Ordering::Release);
-        let replayed = coordinator
-            .supervise_fenced_classified("retry-k".into(), [7; 32], None, &deadline, |_, _| async {
-                Err(error("unused", "retry-k must replay committed receipt"))
-            })
-            .await?;
-        assert!(matches!(replayed, AnyOutput::AgentStop(_)));
-        assert!(coordinator.shutdown(&deadline).await?.complete);
-        drop(coordinator);
-        release_host(&f, host).await
-    })
+            // A later uncommitted retry must NOT downgrade PartialRetryable back to UncommittedPoll.
+            retry_uncommitted.store(true, Ordering::Release);
+            assert!(
+                retry_retained(&coordinator, "post-mut", [9; 32], &deadline)
+                    .await
+                    .is_err()
+            );
+            flood_busy_polls(&coordinator, 140, &deadline).await;
+            assert!(
+                coordinator
+                    .controls
+                    .0
+                    .entries
+                    .lock()
+                    .map_err(|_| "poisoned")?
+                    .contains_key("post-mut"),
+                "PartialRetryable entry must remain monotonic and never be evicted by polls"
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn retried_commit_refreshes_fifo_eviction_order() -> Check {
+        with_coordinator(|coordinator, deadline| async move {
+            let busy = Arc::new(AtomicBool::new(true));
+            let busy_flag = busy.clone();
+            let k_out = sample_stop_output("retry-k", "stopped", true)?;
+            assert!(
+                coordinator
+                    .supervise_fenced_classified(
+                        "retry-k".into(),
+                        [7; 32],
+                        None,
+                        &deadline,
+                        move |_, _| {
+                            let (busy_flag, k_out) = (busy_flag.clone(), k_out.clone());
+                            async move {
+                                if busy_flag.load(Ordering::Acquire) {
+                                    Err(stop_at_work_conflict(None, "busy"))
+                                } else {
+                                    Ok((k_out, ControlOutcome::Committed))
+                                }
+                            }
+                        },
+                    )
+                    .await
+                    .is_err()
+            );
+            for idx in 0..128u32 {
+                let key = format!("c-{idx}");
+                let out = sample_stop_output(&key, "stopped", true)?;
+                let _ = coordinator
+                    .supervise_control(key, [6; 32], &deadline, move |_| {
+                        let out = out.clone();
+                        async move { Ok(out) }
+                    })
+                    .await?;
+            }
+            busy.store(false, Ordering::Release);
+            let settled = retry_retained(&coordinator, "retry-k", [7; 32], &deadline).await?;
+            assert!(matches!(settled, AnyOutput::AgentStop(_)));
+            // K's transition refreshed its FIFO sequence, so K stays retained and replays.
+            busy.store(true, Ordering::Release);
+            let replayed = retry_retained(&coordinator, "retry-k", [7; 32], &deadline).await?;
+            assert!(matches!(replayed, AnyOutput::AgentStop(_)));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn uncommitted_poll_retry_respects_active_capacity_limit() -> Check {
+        with_coordinator(|coordinator, deadline| async move {
+            let poll_ready = Arc::new(AtomicBool::new(false));
+            let poll_flag = poll_ready.clone();
+            let poll_out = sample_stop_output("poll-retry", "stopped", true)?;
+            assert!(
+                coordinator
+                    .supervise_fenced_classified(
+                        "poll-retry".into(),
+                        [4; 32],
+                        None,
+                        &deadline,
+                        move |_, _| {
+                            let (poll_flag, poll_out) = (poll_flag.clone(), poll_out.clone());
+                            async move {
+                                if poll_flag.load(Ordering::Acquire) {
+                                    Ok((poll_out, ControlOutcome::Committed))
+                                } else {
+                                    Err(stop_at_work_conflict(None, "busy"))
+                                }
+                            }
+                        },
+                    )
+                    .await
+                    .is_err()
+            );
+            let settle_zero = Arc::new(AtomicBool::new(false));
+            for idx in 0..MAX_CONTROLS_PER_CLASS {
+                let key = format!("partial-{idx}");
+                let out_partial = sample_stop_output(&key, "unwitnessed", false)?;
+                let out_done = sample_stop_output(&key, "stopped", true)?;
+                let flag = (idx == 0).then(|| settle_zero.clone());
+                let _ = coordinator
+                    .supervise_fenced_classified(key, [5; 32], None, &deadline, move |_, _| {
+                        let (p, d, f) = (out_partial.clone(), out_done.clone(), flag.clone());
+                        async move {
+                            if f.as_ref().is_some_and(|b| b.load(Ordering::Acquire)) {
+                                Ok((d, ControlOutcome::Committed))
+                            } else {
+                                Ok((p, ControlOutcome::PartialRetryable))
+                            }
+                        }
+                    })
+                    .await?;
+            }
+            poll_ready.store(true, Ordering::Release);
+            let cap_err = retry_retained(&coordinator, "poll-retry", [4; 32], &deadline)
+                .await
+                .err()
+                .ok_or("poll retry must refuse when already at active capacity")?;
+            assert!(cap_err.to_string().contains("process request capacity"));
+
+            settle_zero.store(true, Ordering::Release);
+            let settled = retry_retained(&coordinator, "partial-0", [5; 32], &deadline).await?;
+            assert!(matches!(settled, AnyOutput::AgentStop(_)));
+
+            let retried = retry_retained(&coordinator, "poll-retry", [4; 32], &deadline).await?;
+            assert!(matches!(retried, AnyOutput::AgentStop(_)));
+            Ok(())
+        })
+    }
 }
