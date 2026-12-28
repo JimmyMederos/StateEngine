@@ -381,6 +381,38 @@ mod tests {
         }
     }
 
+    fn assert_finish_stop_commit_cases(work: &mut Work, key: &IdempotencyKey) {
+        // 3. Pre-commit StateConflict (No) keeps latch armed to release on drop and key unset.
+        let mut guard_no = IdleStopLatchGuard::arm_for_test();
+        let pre = finish_stop_commit_result::<()>(
+            work,
+            Some(key.clone()),
+            true,
+            &mut guard_no,
+            Err(stop_at_work_conflict(
+                Some(work.meta.session.clone()),
+                "late turn",
+            )),
+        );
+        assert!(matches!(pre, Err(StopOutcomeError::Precondition(_))));
+        assert!(guard_no.is_armed());
+        assert!(work.custody.key.is_none());
+
+        // 4. Commit-uncertain error (Unknown) disarms latch (retains it) and installs key.
+        let mut guard_unknown = IdleStopLatchGuard::arm_for_test();
+        let post = finish_stop_commit_result::<()>(
+            work,
+            Some(key.clone()),
+            true,
+            &mut guard_unknown,
+            Err(SeError::invalid("post-commit", "uncertain")
+                .with_committed(ErrorCommitted::Unknown)),
+        );
+        assert!(matches!(post, Err(StopOutcomeError::Execution(_))));
+        assert!(!guard_unknown.is_armed());
+        assert_eq!(work.custody.key.as_ref(), Some(key));
+    }
+
     #[test]
     fn commit_refusal_keeps_custody_unset_while_uncertain_commit_retains_latch_and_key()
     -> crate::runtime::test_support::Check {
@@ -459,35 +491,7 @@ mod tests {
                 );
                 assert!(work.custody.key.is_none());
 
-                // 3. Pre-commit StateConflict (No) keeps latch armed to release on drop and key unset.
-                let mut guard_no = IdleStopLatchGuard::arm_for_test();
-                let pre = finish_stop_commit_result::<()>(
-                    work,
-                    Some(key.clone()),
-                    true,
-                    &mut guard_no,
-                    Err(stop_at_work_conflict(
-                        Some(work.meta.session.clone()),
-                        "late turn",
-                    )),
-                );
-                assert!(matches!(pre, Err(StopOutcomeError::Precondition(_))));
-                assert!(guard_no.is_armed());
-                assert!(work.custody.key.is_none());
-
-                // 4. Commit-uncertain error (Unknown) disarms latch (retains it) and installs key.
-                let mut guard_unknown = IdleStopLatchGuard::arm_for_test();
-                let post = finish_stop_commit_result::<()>(
-                    work,
-                    Some(key.clone()),
-                    true,
-                    &mut guard_unknown,
-                    Err(SeError::invalid("post-commit", "uncertain")
-                        .with_committed(ErrorCommitted::Unknown)),
-                );
-                assert!(matches!(post, Err(StopOutcomeError::Execution(_))));
-                assert!(!guard_unknown.is_armed());
-                assert_eq!(work.custody.key.as_ref(), Some(&key));
+                assert_finish_stop_commit_cases(work, &key);
             }
             assert!(coordinator.shutdown(&bound()?).await?.complete);
             drop(coordinator);
