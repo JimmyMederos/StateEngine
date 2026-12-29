@@ -23,7 +23,13 @@ impl Watch {
     // Native setup and partial subscription cleanup both run on the pool.
     pub(super) fn arm(home: &Path) -> se_types::Result<Option<Self>> {
         #[cfg(target_os = "macos")]
-        let Some(home_leaf) = home.file_name() else {
+        let canonical = home.canonicalize().ok();
+        #[cfg(target_os = "macos")]
+        let Some(home_leaf) = canonical
+            .as_deref()
+            .and_then(Path::file_name)
+            .or_else(|| home.file_name())
+        else {
             return Ok(None);
         };
         let Ok(source) = NativeSourceWatch::new() else {
@@ -143,15 +149,8 @@ impl Watch {
                 // The macOS stream is relative to the parent. Keep its direct
                 // children and only the machine key below our home.
                 #[cfg(target_os = "macos")]
-                {
-                    let mut parts = Path::new(event.name).iter();
-                    if let (Some(dir), Some(file)) = (parts.next(), parts.next())
-                        && (!dir.eq_ignore_ascii_case(&self.home_leaf)
-                            || !is_key(file)
-                            || parts.next().is_some())
-                    {
-                        continue;
-                    }
+                if !macos_relevant(&self.home_leaf, event.name) {
+                    continue;
                 }
                 relevant = true;
             }
@@ -160,7 +159,21 @@ impl Watch {
     }
 }
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(test, target_os = "macos"))]
+fn macos_relevant(home_leaf: &std::ffi::OsStr, name: &std::ffi::OsStr) -> bool {
+    let mut parts = Path::new(name).iter();
+    let (Some(dir), Some(file)) = (parts.next(), parts.next()) else {
+        return true;
+    };
+    // FSEvents can use different normalization or case on the same volume.
+    // Only reject a sibling when the ASCII comparison is conclusive.
+    let different = dir.as_encoded_bytes().is_ascii()
+        && home_leaf.as_encoded_bytes().is_ascii()
+        && !dir.eq_ignore_ascii_case(home_leaf);
+    !different && is_key(file) && parts.next().is_none()
+}
+
+#[cfg(any(test, windows, target_os = "macos"))]
 fn is_key(name: &std::ffi::OsStr) -> bool {
     name.eq_ignore_ascii_case(std::ffi::OsStr::new("credential"))
 }
@@ -222,6 +235,13 @@ fn only_key_changes_in_the_home_wake_the_monitor() -> Result<(), Box<dyn std::er
         let _entered = rt.enter();
         Watch::arm(&home)?.ok_or("home watch unavailable")?
     };
+    #[cfg(target_os = "macos")]
+    {
+        // Let the setup batch arrive before measuring unrelated writes.
+        std::thread::sleep(Duration::from_millis(250));
+        watch.source.synchronize(Duration::from_secs(2))?;
+        watch.drain()?;
+    }
     for name in ["state.db-wal", "state.db-shm", "endpoint.json"] {
         fs::write(home.join(name), b"fixture")?;
     }
@@ -238,4 +258,17 @@ fn only_key_changes_in_the_home_wake_the_monitor() -> Result<(), Box<dyn std::er
     );
     changed??;
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn macos_keeps_ambiguous_key_names_but_ignores_other_descendants() {
+    use std::ffi::OsStr;
+    let relevant = |home: &str, path: &str| macos_relevant(OsStr::new(home), OsStr::new(path));
+    assert!(relevant("state", "state"));
+    assert!(relevant("state", "STATE/Credential"));
+    assert!(relevant("caf\u{e9}", "cafe\u{301}/credential"));
+    assert!(!relevant("state", "sibling/credential"));
+    assert!(!relevant("caf\u{e9}", "cafe\u{301}/state.db-wal"));
+    assert!(!relevant("state", "state/sessions/credential"));
 }

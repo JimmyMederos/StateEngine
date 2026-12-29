@@ -3,7 +3,7 @@
 mod home;
 use std::{future::Future, pin::Pin, time::Duration};
 use std::{
-    sync::Arc,
+    sync::{Arc, OnceLock},
     task::{Context, Poll},
 };
 use tokio::sync::watch;
@@ -72,18 +72,44 @@ fn with_window(activity: Option<watch::Receiver<u32>>, window: Duration) -> Time
 #[derive(Default)]
 pub(super) struct HomeWatch {
     requested: tokio::sync::Notify,
-    lost: std::sync::atomic::AtomicBool,
+    saw_key: OnceLock<()>,
+    loss: OnceLock<HomeLoss>,
+}
+
+impl HomeWatch {
+    pub(super) fn record_key(&self) {
+        self.saw_key.get_or_init(|| ());
+    }
+
+    fn key_presence(&self) -> KeyPresence {
+        match self.saw_key.get() {
+            Some(()) => KeyPresence::Seen,
+            None => KeyPresence::Unseen,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HomeLoss {
+    Displaced,
+    KeyMissing,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyPresence {
+    Unseen,
+    Seen,
 }
 
 enum HomeProbe {
     Healthy,
     Displaced,
-    KeyAbsent,
+    KeyAbsent(KeyPresence),
     Inconclusive,
 }
 
 impl super::HostLease {
-    fn probe_home(&self) -> std::io::Result<HomeProbe> {
+    fn observe_home(&self) -> std::io::Result<HomeProbe> {
         use se_store::StateFiles;
         use se_types::Read;
 
@@ -92,25 +118,31 @@ impl super::HostLease {
         }
         let key = self.files.0.root().join("credential");
         Ok(match self.files.readback(&key) {
-            Ok(Read::Present { .. }) => HomeProbe::Healthy,
-            Ok(Read::Absent { .. }) => HomeProbe::KeyAbsent,
+            Ok(Read::Present { .. }) => {
+                self.home.record_key();
+                HomeProbe::Healthy
+            }
+            Ok(Read::Absent { .. }) => HomeProbe::KeyAbsent(self.home.key_presence()),
             Ok(Read::Unreadable { .. } | Read::Unknown { .. }) | Err(_) => HomeProbe::Inconclusive,
         })
     }
+
     /// Hold off background opens while the supervisor confirms a deletion.
     /// The database can disappear before the next checkpoint even though
     /// the directory is still pinned. A missing key alone does not fence it.
     pub(crate) fn check_home(&self) -> std::io::Result<bool> {
         let withdrawn = self.home_lost()
-            || match self.probe_home()? {
+            || match self.observe_home()? {
                 HomeProbe::Displaced => true,
-                HomeProbe::KeyAbsent => self
+                HomeProbe::KeyAbsent(KeyPresence::Seen) => self
                     .files
                     .0
                     .inspect_metadata(&self.files.0.root().join("state.db"))
                     .map_err(std::io::Error::other)?
                     .is_none(),
-                HomeProbe::Healthy | HomeProbe::Inconclusive => false,
+                HomeProbe::Healthy
+                | HomeProbe::Inconclusive
+                | HomeProbe::KeyAbsent(KeyPresence::Unseen) => false,
             };
         if withdrawn {
             self.home.requested.notify_one();
@@ -118,8 +150,12 @@ impl super::HostLease {
         Ok(withdrawn)
     }
 
+    pub(super) fn home_loss(&self) -> Option<HomeLoss> {
+        self.home.loss.get().copied()
+    }
+
     pub(crate) fn home_lost(&self) -> bool {
-        self.home.lost.load(std::sync::atomic::Ordering::Acquire)
+        self.home_loss().is_some()
     }
 }
 
@@ -165,7 +201,7 @@ enum HomePhase {
     Watching,
     Confirming(u8),
     Retry,
-    Lost,
+    Lost(HomeLoss),
 }
 
 impl HomePhase {
@@ -173,14 +209,19 @@ impl HomePhase {
         let streak = match self {
             Self::Watching | Self::Retry => 0,
             Self::Confirming(count) => count,
-            Self::Lost => return Self::Lost,
+            Self::Lost(reason) => return Self::Lost(reason),
         };
         match probe {
-            HomeProbe::Healthy => Self::Watching,
-            HomeProbe::Displaced => Self::Lost,
+            HomeProbe::Healthy | HomeProbe::KeyAbsent(KeyPresence::Unseen) => Self::Watching,
+            HomeProbe::Displaced => Self::Lost(HomeLoss::Displaced),
             HomeProbe::Inconclusive => Self::Retry,
-            HomeProbe::KeyAbsent if streak + 1 >= KEY_ABSENT_CONFIRMATIONS => Self::Lost,
-            HomeProbe::KeyAbsent => Self::Confirming(streak + 1),
+            HomeProbe::KeyAbsent(KeyPresence::Seen) => {
+                if streak + 1 >= KEY_ABSENT_CONFIRMATIONS {
+                    Self::Lost(HomeLoss::KeyMissing)
+                } else {
+                    Self::Confirming(streak + 1)
+                }
+            }
         }
     }
 }
@@ -210,7 +251,7 @@ pub(super) async fn watch_home(
                 } else {
                     Ok(None)
                 };
-                Ok((armed, pin.probe_home().unwrap_or(HomeProbe::Inconclusive)))
+                Ok((armed, pin.observe_home().unwrap_or(HomeProbe::Inconclusive)))
             })
             .await
         }
@@ -227,11 +268,8 @@ pub(super) async fn watch_home(
         };
         phase = phase.observe(probe);
         match phase {
-            HomePhase::Lost => {
-                lease
-                    .home
-                    .lost
-                    .store(true, std::sync::atomic::Ordering::Release);
+            HomePhase::Lost(reason) => {
+                lease.home.loss.get_or_init(|| reason);
                 break;
             }
             HomePhase::Confirming(_) => {
@@ -289,18 +327,22 @@ mod tests {
         use HomePhase::{Confirming, Lost, Retry, Watching};
         use HomeProbe::{Displaced, Healthy, Inconclusive, KeyAbsent};
 
-        assert_eq!(Watching.observe(Displaced), Lost);
+        assert_eq!(Watching.observe(KeyAbsent(KeyPresence::Unseen)), Watching);
+        assert_eq!(Watching.observe(Displaced), Lost(HomeLoss::Displaced));
         let mut phase = Watching;
         for count in 1..KEY_ABSENT_CONFIRMATIONS {
-            phase = phase.observe(KeyAbsent);
+            phase = phase.observe(KeyAbsent(KeyPresence::Seen));
             assert_eq!(phase, Confirming(count));
         }
-        assert_eq!(phase.observe(KeyAbsent), Lost);
+        assert_eq!(
+            phase.observe(KeyAbsent(KeyPresence::Seen)),
+            Lost(HomeLoss::KeyMissing)
+        );
         for count in 1..KEY_ABSENT_CONFIRMATIONS {
             for (interruption, expected) in [(Healthy, Watching), (Inconclusive, Retry)] {
                 let phase = Confirming(count).observe(interruption);
                 assert_eq!(phase, expected);
-                assert_eq!(phase.observe(KeyAbsent), Confirming(1));
+                assert_eq!(phase.observe(KeyAbsent(KeyPresence::Seen)), Confirming(1));
             }
         }
         let mut phase = Watching;
@@ -310,13 +352,19 @@ mod tests {
         }
     }
 
-    fn prepared() -> Result<
+    fn prepared(
+        key: KeyPresence,
+    ) -> Result<
         (fixture::Fixture, tokio::runtime::Runtime, HostedRuntime),
         Box<dyn std::error::Error>,
     > {
         let init = initialize_host_process()?;
         let f = fixture::Fixture::new()?;
         fixture::seed(&f)?;
+        if key == KeyPresence::Unseen {
+            let root = &f.options.state_directory;
+            std::fs::rename(root.join("credential"), root.join("saved"))?;
+        }
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
@@ -330,9 +378,103 @@ mod tests {
     }
 
     #[test]
+    fn keyless_home_waits_for_its_first_key() -> fixture::Check {
+        let (f, rt, mut host) = prepared(KeyPresence::Unseen)?;
+        let root = &f.options.state_directory;
+        let (_stop, stopped) = watch::channel(None);
+        let monitor = rt.spawn(watch_home(
+            host.lease.clone(),
+            host.blocking_pool(),
+            stopped,
+        ));
+        rt.block_on(async { tokio::time::sleep(Duration::from_millis(600)).await });
+        assert!(!monitor.is_finished());
+        assert!(!host.lease.home_lost());
+        assert!(!host.lease.check_home()?);
+        std::fs::rename(root.join("saved"), root.join("credential"))?;
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while host.lease.home.key_presence() == KeyPresence::Unseen {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+        })?;
+        std::fs::remove_file(root.join("credential"))?;
+        rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), monitor).await })???;
+        assert_eq!(host.lease.home_loss(), Some(HomeLoss::KeyMissing));
+        let report = rt.block_on(host.drain_storage(&fixture::bound()?))?;
+        assert!(report.writer_joined && report.pending.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn background_opens_require_both_names_to_be_missing_before_withdrawal() -> fixture::Check {
+        for key in [KeyPresence::Seen, KeyPresence::Unseen] {
+            let (f, rt, mut host) = prepared(key)?;
+            // Release SQLite's Windows handles while retaining the actual lease.
+            let report = rt.block_on(host.drain_storage(&fixture::bound()?))?;
+            assert!(report.writer_joined && report.pending.is_empty());
+            let lease = host.lease.clone();
+            drop(host);
+            let root = &f.options.state_directory;
+            if key == KeyPresence::Seen {
+                std::fs::remove_file(root.join("credential"))?;
+            }
+            assert!(!lease.check_home()?);
+            std::fs::remove_file(root.join("state.db"))?;
+            assert_eq!(lease.check_home()?, key == KeyPresence::Seen);
+            assert!(!lease.home_lost());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unreadable_key_and_brief_absence_keep_the_host_alive() -> fixture::Check {
+        let (f, rt, mut host) = prepared(KeyPresence::Seen)?;
+        let root = &f.options.state_directory;
+        let key = root.join("credential");
+        let saved = root.join("saved");
+        let (stop, stopped) = watch::channel(None);
+        let monitor = rt.spawn(watch_home(
+            host.lease.clone(),
+            host.blocking_pool(),
+            stopped,
+        ));
+        let wait = |ms| rt.block_on(async { tokio::time::sleep(Duration::from_millis(ms)).await });
+        wait(100);
+        std::fs::rename(&key, &saved)?;
+        std::fs::create_dir(&key)?;
+        assert!(matches!(
+            host.lease.observe_home()?,
+            HomeProbe::Inconclusive
+        ));
+        host.admission_context().probe_home();
+        wait(600);
+        assert!(!monitor.is_finished() && !host.lease.home_lost());
+        std::fs::remove_dir(&key)?;
+        std::fs::rename(&saved, &key)?;
+        host.admission_context().probe_home();
+        wait(100);
+        std::fs::rename(&key, &saved)?;
+        host.admission_context().probe_home();
+        wait(50);
+        std::fs::rename(saved, key)?;
+        wait(600);
+        assert!(!monitor.is_finished() && !host.lease.home_lost());
+        stop.send_replace(None);
+        rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), monitor).await })???;
+        assert_eq!(host.lease.home_loss(), None);
+        let report = rt.block_on(host.drain_storage(&fixture::bound()?))?;
+        assert!(report.writer_joined && report.pending.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn probe_requests_cannot_accelerate_confirmation() -> fixture::Check {
-        let (f, rt, mut host) = prepared()?;
+        let (f, rt, mut host) = prepared(KeyPresence::Seen)?;
         std::fs::remove_file(f.options.state_directory.join("credential"))?;
+        assert_eq!(host.lease.home.key_presence(), KeyPresence::Seen);
         assert!(!host.lease.check_home()?);
         let context = host.admission_context();
         let (_stop, stopped) = watch::channel(None);
@@ -360,7 +502,7 @@ mod tests {
 
     #[test]
     fn missing_key_stops_a_host_with_an_intact_directory() -> fixture::Check {
-        let (f, rt, mut host) = prepared()?;
+        let (f, rt, mut host) = prepared(KeyPresence::Seen)?;
         let root = &f.options.state_directory;
         let endpoint = root.join("endpoint.json");
         std::fs::write(&endpoint, b"{}")?;
@@ -377,7 +519,7 @@ mod tests {
         std::fs::remove_file(endpoint)?;
         std::fs::remove_file(root.join("credential"))?;
         rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), monitor).await })???;
-        assert!(host.lease.home_lost());
+        assert_eq!(host.lease.home_loss(), Some(HomeLoss::KeyMissing));
         for name in ["runtime.lock", "state.db"] {
             assert!(root.join(name).is_file());
         }
@@ -391,7 +533,7 @@ mod tests {
     #[test]
     fn admission_requests_a_probe_even_before_the_next_tick()
     -> Result<(), Box<dyn std::error::Error>> {
-        let (f, rt, mut host) = prepared()?;
+        let (f, rt, mut host) = prepared(KeyPresence::Seen)?;
         let context = host.admission_context();
         let root = &f.options.state_directory;
         let key = root.join("credential");
