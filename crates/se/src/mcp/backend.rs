@@ -44,6 +44,7 @@ impl Backend {
         metadata: Option<&serde_json::Value>,
         supplied: Option<Arc<Secret>>,
     ) -> Result<Option<Arc<Secret>>> {
+        self.guest_started_host = false;
         if let Some(metadata) = metadata {
             let object = metadata
                 .as_object()
@@ -100,7 +101,12 @@ impl Backend {
     /// verified `Prepared` pin returns `SessionNotActive` (never for revoked,
     /// expired, fenced or wrong-purpose pins), allowing discovery before C3 commits.
     pub fn check_session(&mut self, secret: &Secret) -> Result<()> {
-        match self.call_once(secret, AnyOp::ProjectStatus(ProjectStatus::default())) {
+        let mut started_host = std::mem::take(&mut self.guest_started_host);
+        match self.call_once(
+            secret,
+            AnyOp::ProjectStatus(ProjectStatus::default()),
+            &mut started_host,
+        ) {
             Ok(_) => Ok(()),
             Err(error) if is_session_not_active(&error) => Ok(()),
             Err(error) => Err(error),
@@ -204,11 +210,14 @@ impl Backend {
     pub fn call(&mut self, secret: &Secret, operation: AnyOp) -> Result<serde_json::Value> {
         let started = Instant::now();
         let launched = self.managed_hash == Some(Sha256::digest(secret.expose()).into());
+        let mut started_host = std::mem::take(&mut self.guest_started_host);
         loop {
-            match self.call_once(secret, operation.clone()) {
+            match self.call_once(secret, operation.clone(), &mut started_host) {
                 Err(error) if is_session_not_active(&error) && launched => {
                     let mut options = crate::route::execute::options();
-                    charge_elapsed(&mut options, started)?;
+                    charge_elapsed(&mut options, started).map_err(|e| {
+                        crate::ipc::PreReplyPolicy::from_autostart(started_host).map_pre_reply(e)
+                    })?;
                     std::thread::sleep(options.timeout.min(std::time::Duration::from_millis(25)));
                 }
                 other => return other,
@@ -216,12 +225,16 @@ impl Backend {
         }
     }
 
-    fn call_once(&mut self, secret: &Secret, operation: AnyOp) -> Result<serde_json::Value> {
+    fn call_once(
+        &mut self,
+        secret: &Secret,
+        operation: AnyOp,
+        started_host: &mut bool,
+    ) -> Result<serde_json::Value> {
         let mut options = crate::route::execute::options();
         let started = Instant::now();
-        let started_host = std::mem::take(&mut self.guest_started_host)
-            | self.ensure_client(secret, &operation, started)?;
-        let policy = crate::ipc::PreReplyPolicy::from_autostart(started_host);
+        *started_host |= self.ensure_client(secret, &operation, started)?;
+        let policy = crate::ipc::PreReplyPolicy::from_autostart(*started_host);
         // Discovery/authentication consume this call's original budget too.
         options.timeout = crate::ipc::mcp_timeout(&operation);
         charge_elapsed(&mut options, started).map_err(|e| policy.map_pre_reply(e))?;
@@ -246,7 +259,7 @@ impl Backend {
                     && operation.meta().effect == se_core::registry::Effect::Read
                     && error.code() == se_types::Code::IpcUnavailable =>
             {
-                self.reconnect_guest(guest_project.as_ref(), operation, started, started_host)?
+                self.reconnect_guest(guest_project.as_ref(), operation, started, *started_host)?
             }
             Err(error) if expired_session(&error) && std::env::var_os("SE_SESSION").is_some() => {
                 self.client = None;
@@ -501,8 +514,19 @@ impl se_host::McpBackend for Backend {
     async fn bound_principal(&mut self, capability: Arc<Secret>) -> Result<McpPrincipal> {
         Backend::principal(self, &capability)
     }
+    fn request_started_host(&self) -> bool {
+        self.guest_started_host
+    }
+    fn clear_request_started_host(&mut self) {
+        self.guest_started_host = false;
+    }
     async fn atlas_available(&mut self, capability: Arc<Secret>) -> Result<bool> {
-        let status = self.call_once(&capability, AnyOp::ProjectStatus(ProjectStatus::default()));
+        let mut started_host = std::mem::take(&mut self.guest_started_host);
+        let status = self.call_once(
+            &capability,
+            AnyOp::ProjectStatus(ProjectStatus::default()),
+            &mut started_host,
+        );
         atlas_after_status(status, self.home.clone())
     }
     async fn call(
