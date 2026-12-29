@@ -55,6 +55,7 @@ pub(crate) async fn wait_mail(
                 subject: "mail_wait".into(),
                 reason: "the authenticated session differs from the requested session_id".into(),
                 next_step: "Inspect the active session before retrying mail_wait.".into(),
+                stop_conflict: None,
             },
         ))
         .with_committed(se_types::ErrorCommitted::No));

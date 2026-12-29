@@ -36,6 +36,7 @@ pub(super) struct State {
     pub failure: Option<se_types::ErrorBody>,
     pub(super) host_close: settle::HostClose,
     pub(super) pending_approvals: approval::CodexApprovals,
+    pub(super) conditional_stop_latched: bool,
 }
 #[derive(Default)]
 pub struct Completion {
@@ -88,6 +89,36 @@ impl Binding {
             .conversation
             .clone()
             .ok_or_else(|| SeError::invalid("Codex binding", "the actual initialized thread"))
+    }
+    pub fn live_idle(&self) -> crate::harness::binding::LiveIdle {
+        let Ok(state) = self.state.lock() else {
+            return crate::harness::binding::LiveIdle::Uncertain(
+                "Codex session state is unreadable",
+            );
+        };
+        check_codex_state_idle(self.attended, &state)
+    }
+    pub fn try_latch_idle_stop(&self) -> crate::harness::binding::LiveIdle {
+        let Ok(mut state) = self.state.lock() else {
+            return crate::harness::binding::LiveIdle::Uncertain(
+                "Codex session state is unreadable",
+            );
+        };
+        let idle = check_codex_state_idle(self.attended, &state);
+        if idle == crate::harness::binding::LiveIdle::Idle {
+            state.conditional_stop_latched = true;
+        }
+        idle
+    }
+    pub fn release_idle_stop_latch(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.conditional_stop_latched = false;
+        }
+    }
+    pub(super) fn is_conditional_stop_latched(&self) -> bool {
+        self.state
+            .lock()
+            .is_ok_and(|state| state.conditional_stop_latched)
     }
     pub fn active_turn(&self) -> Result<Option<String>> {
         let state = self.state.lock().map_err(|_| poisoned())?;
@@ -430,6 +461,35 @@ fn encoded_size(value: &Value) -> Result<usize> {
         .map_err(|e| se_core::scope::unreadable("Codex event encoding", &e.to_string()))
 }
 
+fn check_codex_state_idle(attended: bool, state: &State) -> crate::harness::binding::LiveIdle {
+    use crate::harness::binding::LiveIdle;
+    if attended {
+        return LiveIdle::Uncertain("attended Codex terminal session cannot be verified as idle");
+    }
+    if state.failure.is_some() {
+        return LiveIdle::Uncertain("Codex session stream reported a failure");
+    }
+    if state.end_expected() {
+        return LiveIdle::Uncertain("Codex session transport is closing");
+    }
+    if state.conversation.is_none() {
+        return LiveIdle::Uncertain("Codex thread is not established");
+    }
+    if state.restoring {
+        return LiveIdle::AtWork("Codex session restoration is in progress");
+    }
+    if state.pending_approvals.has_pending() {
+        return LiveIdle::AtWork("pending tool approval awaits a decision");
+    }
+    if state.active_turn.is_some() || state.progress.is_at_work() {
+        return LiveIdle::AtWork("active turn in progress");
+    }
+    if !state.pending.is_empty() {
+        return LiveIdle::AtWork("Codex RPC request is in flight");
+    }
+    LiveIdle::Idle
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -559,6 +619,30 @@ mod tests {
         )?);
         assert!(state.capture_overflow.is_some());
         assert_eq!(state.canonical.len(), 128);
+        Ok(())
+    }
+    #[test]
+    fn live_idle_refuses_attended_unestablished_and_in_flight_codex_sessions() -> Result<()> {
+        use crate::harness::binding::LiveIdle;
+        let mut st = state(false)?;
+        st.active_turn = None;
+        assert_eq!(check_codex_state_idle(false, &st), LiveIdle::Idle);
+        assert!(matches!(
+            check_codex_state_idle(true, &st),
+            LiveIdle::Uncertain(_)
+        ));
+        let (tx, _rx) = oneshot::channel();
+        st.pending.insert(1, tx);
+        assert!(matches!(
+            check_codex_state_idle(false, &st),
+            LiveIdle::AtWork(_)
+        ));
+        st.pending.clear();
+        st.conversation = None;
+        assert!(matches!(
+            check_codex_state_idle(false, &st),
+            LiveIdle::Uncertain(_)
+        ));
         Ok(())
     }
 }

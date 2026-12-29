@@ -58,15 +58,34 @@ pub struct WriteRetryIdentity {
     pub natural_events: Vec<EventId>,
 }
 
+/// Machine-readable reason why a conditional `agent.stop` was refused with `state-conflict`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StopConflictReason {
+    /// The target session (or a launch, takeover, approval, or seat change for it) is at work,
+    /// or its live activity state cannot be proved idle.
+    AtWork,
+    /// The target's current or latest session does not match `expected_session_id`.
+    AnotherSession,
+}
+
+/// Structured detail carried inside `details::StateConflict` on conditional `agent.stop` refusals.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct StopConflict {
+    pub reason: StopConflictReason,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
+}
+
 macro_rules! codes {
-    ($($variant:ident => ($wire:literal,$class:ident,$committed:ident) { $($field:ident:$ty:ty),* $(,)? } => $message:literal,$remedy:literal;)+) => {
+    ($($variant:ident => ($wire:literal,$class:ident,$committed:ident) { $($(#[$attr:meta])* $field:ident:$ty:ty),* $(,)? } => $message:literal,$remedy:literal;)+) => {
         $(const _: [();1] = [();($wire.len()>0 && $message.len()>0 && $remedy.len()>1) as usize];)+
         #[non_exhaustive]
         #[derive(Clone,Copy,Debug,Eq,PartialEq,Hash,Serialize,Deserialize,JsonSchema)]
         pub enum Code{$(#[serde(rename=$wire)] $variant,)+}
         pub mod details{use super::*;$(
             #[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize,JsonSchema)]
-            pub struct $variant{$(pub $field:$ty,)*}
+            pub struct $variant{$($(#[$attr])* pub $field:$ty,)*}
         )+}
         #[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize,JsonSchema)]
         #[serde(tag="code",content="detail")]
@@ -137,6 +156,22 @@ impl HumanValue for WriteRetryIdentity {
             self.key.human(),
             self.natural_events.human()
         )
+    }
+}
+impl HumanValue for StopConflictReason {
+    fn human(&self) -> String {
+        match self {
+            Self::AtWork => "at_work".into(),
+            Self::AnotherSession => "another_session".into(),
+        }
+    }
+}
+impl HumanValue for StopConflict {
+    fn human(&self) -> String {
+        match &self.session_id {
+            Some(session) => format!("{} ({session})", self.reason.human()),
+            None => self.reason.human(),
+        }
     }
 }
 impl<T: HumanValue + ?Sized> HumanValue for Box<T> {

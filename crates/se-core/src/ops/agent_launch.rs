@@ -113,6 +113,7 @@ fn expected_setting_conflict(op: &str, field: &str, reason: &str) -> se_types::S
             subject: format!("{op} ({field})"),
             reason: reason.into(),
             next_step: "Inspect the agent with `agent.show` or `agent.list` to review its current harness, model, and profile before retrying.".into(),
+            stop_conflict: None,
         },
     ))
     .with_committed(se_types::ErrorCommitted::No)

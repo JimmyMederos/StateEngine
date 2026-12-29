@@ -179,6 +179,7 @@ pub fn foreground(
                     subject: "foreground host".into(),
                     reason: format!("A StateEngine host is already running for this home (PID {}).", process.pid),
                     next_step: "Run se status with the same --home to inspect and use the existing host, or se down before starting a foreground host.".into(),
+                    stop_conflict: None,
                 },
             ))
             .with_committed(se_types::ErrorCommitted::No));
@@ -309,6 +310,7 @@ pub fn down<R: se_store::ReadStore>(
                             reason: format!("Retained stale endpoint {} as {}, but shutdown remains unproved: {error}",
                                 retained.original.to_local()?.display(), retained.retained.to_local()?.display()),
                             next_step: "Keep the retained record and run se status with this same --home; resolve the named custody before retrying se down.".into(),
+                            stop_conflict: None,
                         }
                     )).with_cause(error)),
                     (result, _) => result,

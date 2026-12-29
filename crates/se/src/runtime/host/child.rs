@@ -299,6 +299,7 @@ pub(super) fn configuration_changed() -> se_types::SeError {
             subject: "host configuration".into(),
             reason: "config.toml changed while the host was starting, so it would not run the saved file".into(),
             next_step: "Run the command again; the host then starts from the saved configuration".into(),
+            stop_conflict: None,
         },
     ))
 }

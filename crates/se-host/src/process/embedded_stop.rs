@@ -309,3 +309,21 @@ mod shutdown_tests {
         Ok(())
     }
 }
+
+impl LaunchCoordinator {
+    pub(super) fn has_embedded_binding(current: &ControlTarget) -> bool {
+        if current
+            .sessions
+            .iter()
+            .any(|s| process_commit::embedded_session(s).is_some())
+        {
+            return true;
+        }
+        current.sessions.is_empty()
+            && current.processes.is_empty()
+            && matches!(
+                &current.latest_session,
+                Read::Present { value } if process_commit::embedded_session(value).is_some()
+            )
+    }
+}

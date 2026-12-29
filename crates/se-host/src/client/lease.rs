@@ -263,19 +263,27 @@ impl crate::client::BlockingIpcClient {
         let warmup_budget = warmup.budget();
         let started = Instant::now();
         let mut attempt = 0usize;
+        let mut caps = Some(vec![
+            crate::CAPABILITY_IPC_CAPABILITIES.into(),
+            crate::CAPABILITY_ATLAS_ASK.into(),
+        ]);
         loop {
-            attempt += 1;
             match Self::connect_before(
                 endpoint,
                 credential.for_renewal()?,
                 maximum_reply_bytes,
                 options,
                 &warmup,
-                None,
+                caps.clone(),
             ) {
                 Ok(connection) => return Ok(connection),
+                Err(error) if error.class() == se_types::Class::Usage && caps.is_some() => {
+                    caps = None;
+                    continue;
+                }
                 Err(error) if !is_handshake_timeout(&error) => return Err(error),
                 Err(error) => {
+                    attempt += 1;
                     if attempt < COLD_HELLO_ATTEMPTS
                         && let Ok(remaining) = warmup.remaining()
                     {

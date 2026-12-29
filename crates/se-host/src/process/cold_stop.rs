@@ -11,7 +11,91 @@ use se_store::{
     Actor, Admission, ControlTarget, EventBody, OwnerGuardProcess, ProcessState, Scope,
 };
 use se_types::{Read, Result, SeError};
+/// Cold conditional-stop classification when no live processes or sessions are
+/// listed in `ControlTarget`, preventing `if_idle` from manufacturing a witnessed
+/// `already-stopped` exit for an ownership-released `StopUnproved` lifecycle.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ColdIdleDisposition {
+    AlreadyStopped,
+    ReleasedOwnership,
+    CannotVerify(&'static str),
+}
+
+pub(super) fn cold_idle_disposition(control: &ControlTarget) -> Result<ColdIdleDisposition> {
+    let head = match &control.latest_process {
+        Read::Absent { .. } => return Ok(ColdIdleDisposition::AlreadyStopped),
+        Read::Unknown { .. } | Read::Unreadable { .. } => {
+            return Ok(ColdIdleDisposition::CannotVerify(
+                "latest process state is unreadable",
+            ));
+        }
+        Read::Present { value } => value,
+    };
+    let (identity, state) = match se_core::ops::stop_plan::classify_stop_event(&head.current.body) {
+        se_core::ops::stop_plan::StopEventFact::Process { identity, state } => (identity, state),
+        se_core::ops::stop_plan::StopEventFact::LiveSession { .. }
+        | se_core::ops::stop_plan::StopEventFact::EndedSession(_)
+        | se_core::ops::stop_plan::StopEventFact::Other => {
+            return Ok(ColdIdleDisposition::CannotVerify(
+                "latest process projection is unreadable",
+            ));
+        }
+    };
+    let checkpoint =
+        se_proc::decode_checkpoint(identity.custody.format_version, &identity.custody.record)
+            .map_err(|e| error("cold stop checkpoint", e))?;
+    Ok(cold_idle_disposition_for_checkpoint(state, &checkpoint))
+}
+
+fn cold_idle_disposition_for_checkpoint(
+    state: ProcessState,
+    checkpoint: &se_proc::Checkpoint,
+) -> ColdIdleDisposition {
+    if released_ownership(checkpoint).is_some() {
+        return ColdIdleDisposition::ReleasedOwnership;
+    }
+    if matches!(state, ProcessState::Exited | ProcessState::Historical) {
+        return ColdIdleDisposition::AlreadyStopped;
+    }
+    ColdIdleDisposition::CannotVerify("latest process lifecycle has not exited")
+}
+
 impl LaunchCoordinator {
+    /// Read-only cold recovery for an ownership-released `StopUnproved` lifecycle:
+    /// preserves the unwitnessed release receipt without running `reconcile` or `finish`.
+    pub(super) async fn cold_stop_released_only(
+        self: &Arc<Self>,
+        control: &ControlTarget,
+        project: &se_types::ProjectId,
+        deadline: &Deadline,
+    ) -> Result<Option<Arc<Job>>> {
+        let Some((row, _)) = self.cold_stop_inventory(control, project)? else {
+            return Ok(None);
+        };
+        let checkpoint = se_proc::decode_checkpoint(
+            row.identity.custody.format_version,
+            &row.identity.custody.record,
+        )
+        .map_err(|e| error("cold stop checkpoint", e))?;
+        let Some(released) = released_ownership(&checkpoint) else {
+            return Ok(None);
+        };
+        let admission = Admission {
+            scope: Scope::Project(project.clone()),
+            actor: Actor::Human(self.human.clone()),
+            session: None,
+            generation: self.store.generation.get(),
+        };
+        let work = self
+            .assemble_recovered_work(&row, admission, Some(released), deadline)
+            .await?;
+        let job = self.retain_recovered(work)?;
+        {
+            let _locked = job.lock().await;
+            self.settle(&job);
+        }
+        Ok(Some(job))
+    }
     pub(super) async fn cold_stop_job(
         self: &Arc<Self>,
         control: &ControlTarget,
@@ -455,4 +539,88 @@ pub(super) fn fill_embedded_retired(
     row.witness.state = "binding-retired".into();
     row.witness.method = row.method.clone();
     row.enumeration = "external-service-not-inventoried".into();
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod cold_idle_tests {
+    use super::*;
+    use se_proc::{
+        Checkpoint, CheckpointKind, CheckpointPrincipal, ContainmentGuarantee, EntryMethod,
+        EnumerationExtent, GenerationId, HostInstanceId, LifecycleState, Population, ProcessRecord,
+        RemainingScope, RootPublication, ScopeIdentity, UncontainedReason, UnwitnessedRelease,
+    };
+    use se_types::{AgentId, LifecycleId};
+    use std::num::NonZeroU64;
+
+    fn sample_checkpoint(released: bool) -> Result<Checkpoint> {
+        let me = se_proc::current_process_identity(se_types::MachineId::new("cold-idle-test")?)
+            .map_err(|e| error("test self", e))?;
+        let lifecycle = LifecycleId::from_parts(1_700_000_000_000, [9; 10])?;
+        let generation = GenerationId::new(1).map_err(|e| error("test generation", e))?;
+        let scope = ScopeIdentity::LinuxTracked {
+            process_group: me.pid,
+            root: me.clone(),
+        };
+        let release = released.then(|| UnwitnessedRelease {
+            lifecycle: lifecycle.clone(),
+            generation,
+            revision: NonZeroU64::MIN,
+            scope: scope.clone(),
+            remaining: RemainingScope {
+                population: Population::Empty,
+                extent: EnumerationExtent::Complete,
+                known_live: Vec::new(),
+                observed_at_unix_ns: 1,
+            },
+            released_at_unix_ns: 1,
+        });
+        let record = ProcessRecord {
+            format_version: 1,
+            lifecycle: lifecycle.clone(),
+            host: HostInstanceId([5; 16]),
+            owner: me.clone(),
+            generation,
+            root: me,
+            macos_boot_session: None,
+            scope,
+            tracked_obligations: None,
+            guarantee: ContainmentGuarantee::Uncontained {
+                reason: UncontainedReason::NoDelegation,
+            },
+            entry: EntryMethod::LinuxProcessGroup,
+            state: LifecycleState::StopUnproved,
+            ownership_release: release,
+            exit_status: None,
+            observed_at_unix_ns: 1,
+            argv_sha256: [0; 32],
+        };
+        Ok(Checkpoint {
+            format_version: 1,
+            lifecycle,
+            principal: CheckpointPrincipal::Agent(AgentId::from_parts(1_700_000_000_000, [8; 10])?),
+            session: None,
+            root_identity: RootPublication::Identified,
+            checkpoint: CheckpointKind::Process(record),
+        })
+    }
+
+    #[test]
+    fn cold_idle_disposition_preserves_released_ownership_instead_of_already_stopped() -> Result<()>
+    {
+        let released = sample_checkpoint(true)?;
+        assert_eq!(
+            cold_idle_disposition_for_checkpoint(ProcessState::StopUnproved, &released),
+            ColdIdleDisposition::ReleasedOwnership
+        );
+        let unreleased = sample_checkpoint(false)?;
+        assert!(matches!(
+            cold_idle_disposition_for_checkpoint(ProcessState::StopUnproved, &unreleased),
+            ColdIdleDisposition::CannotVerify(_)
+        ));
+        assert_eq!(
+            cold_idle_disposition_for_checkpoint(ProcessState::Exited, &unreleased),
+            ColdIdleDisposition::AlreadyStopped
+        );
+        Ok(())
+    }
 }

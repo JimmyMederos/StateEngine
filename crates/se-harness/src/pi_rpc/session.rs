@@ -177,6 +177,35 @@ impl Session {
         })
     }
 
+    pub fn live_idle(&self) -> crate::harness::binding::LiveIdle {
+        use crate::harness::binding::LiveIdle;
+        if self.closing.load(Ordering::Acquire) {
+            return LiveIdle::Uncertain("Pi session is closing");
+        }
+        let Ok(state) = self.lock() else {
+            return LiveIdle::Uncertain("Pi session state is unreadable");
+        };
+        let Ok(transport) = self.connection.diagnostics() else {
+            return LiveIdle::Uncertain("Pi transport diagnostics are unreadable");
+        };
+        if state.effective_failure().is_some() || transport.failure.is_some() {
+            return LiveIdle::Uncertain("Pi session stream reported a failure");
+        }
+        if state.open.conversation().is_none() {
+            return LiveIdle::Uncertain("Pi conversation is not established");
+        }
+        if let Some(retained) = state.phase.retained_turn() {
+            if !retained.permissions.is_empty() {
+                return LiveIdle::AtWork("pending tool approval awaits a decision");
+            }
+            if retained.cancelling != Cancellation::None {
+                return LiveIdle::AtWork("turn cancellation is in progress");
+            }
+            return LiveIdle::AtWork("active turn in progress");
+        }
+        LiveIdle::Idle
+    }
+
     pub async fn open(&self, req: OpenRequest<'_>, cx: CallContext) -> Result<String> {
         let deadline = until(&cx)?;
         let _input = wait_until(

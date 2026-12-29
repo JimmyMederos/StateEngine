@@ -134,6 +134,7 @@ impl LaunchCoordinator {
                             subject: "remote delegation".into(),
                             reason: "the delegated worker's or anchor's resolved permissions drifted or exceed the anchor's Owner-approved permissions".into(),
                             next_step: "Narrow the worker's profile or review the anchor's permissions before retrying with a new key.".into(),
+                            stop_conflict: None,
                         },
                     ))),
                 }

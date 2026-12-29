@@ -27,6 +27,20 @@ impl QualifiedControl {
         Ok(())
     }
 
+    pub async fn require_session_idle(&self, session: &str, deadline: &Deadline) -> Result<()> {
+        if session.is_empty() {
+            return Err(binding_error("Grapt conversation id is absent"));
+        }
+        let before = self.binding(session, deadline).await?;
+        before.require_bound()?;
+        self.control.require_idle(deadline).await?;
+        self.control
+            .require_no_pending_permissions(session, deadline)
+            .await?;
+        let after = self.binding(session, deadline).await?;
+        NoticeBinding::verify_idle_pair(session, &before, &after)
+    }
+
     pub async fn binding(&self, session: &str, deadline: &Deadline) -> Result<NoticeBinding> {
         let current = self.control.binding(session, deadline).await?;
         self.service.require_same(&current.service)?;
@@ -648,6 +662,14 @@ impl AdapterBinding for Arc<Binding> {
             capture_pending: changed,
             failure,
             ..Default::default()
+        }
+    }
+    fn live_idle(&self) -> crate::harness::binding::LiveIdle {
+        use crate::harness::binding::LiveIdle;
+        match self.diagnostics.lock() {
+            Ok(diagnostics) if diagnostics.failure.is_none() => LiveIdle::Idle,
+            Ok(_) => LiveIdle::Uncertain("Grapt stream reported a failure"),
+            Err(_) => LiveIdle::Uncertain("Grapt stream diagnostics are unreadable"),
         }
     }
     fn stop_policy(&self) -> StopPolicy {

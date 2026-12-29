@@ -92,6 +92,7 @@ fn verify_project_correspondence(
                             "source human {source} in project {project_id} has earlier correspondence {mapped_id:?}; requested target is {target}"
                         ),
                         next_step: "Reuse the earlier correspondence, including its --map-human argument; another request key cannot replace it. Preserve this home and use a separate destination for a different identity correspondence.".into(),
+                        stop_conflict: None,
                     },
                 )));
             }

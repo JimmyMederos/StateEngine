@@ -7,6 +7,21 @@ use se_store::{Admission, AtomicBatch, CommitReceipt, SqliteSnapshot};
 use se_types::{Generation, Read, Result};
 use std::sync::Arc;
 
+/// Separates errors guaranteed to happen before handing a batch to the SQLite
+/// writer from errors that occur during or after writer submission.
+pub(crate) enum FencedCommitError {
+    BeforeSubmit(se_types::SeError),
+    AfterSubmit(se_types::SeError),
+}
+
+impl FencedCommitError {
+    pub(crate) fn into_error(self) -> se_types::SeError {
+        match self {
+            Self::BeforeSubmit(err) | Self::AfterSubmit(err) => err,
+        }
+    }
+}
+
 pub(crate) struct Store {
     pub record_feed: Arc<crate::atlas_runtime::record_fence::RecordFeedFence>,
     pub reader: Arc<se_store::SqliteReader>,
@@ -85,6 +100,15 @@ impl Store {
         batch: AtomicBatch,
         deadline: &Deadline,
     ) -> Result<CommitReceipt> {
+        self.submit_unpermitted_phased(batch, deadline)
+            .await
+            .map_err(FencedCommitError::into_error)
+    }
+    async fn submit_unpermitted_phased(
+        &self,
+        batch: AtomicBatch,
+        deadline: &Deadline,
+    ) -> std::result::Result<CommitReceipt, FencedCommitError> {
         if batch.events.iter().any(|event| {
             matches!(
                 event.body,
@@ -92,12 +116,12 @@ impl Store {
                     | se_store::EventBody::RemoteDelegateAttributed { .. }
             )
         }) {
-            return Err(error(
+            return Err(FencedCommitError::BeforeSubmit(error(
                 "remote launch reservation",
                 "the original boundary permit must accompany a remote launch or delegation",
-            ));
+            )));
         }
-        self.submit_lifecycle_fenced(batch, deadline, None, None)
+        self.submit_lifecycle_fenced_phased(batch, deadline, None, None)
             .await
     }
     pub async fn commit_if_needed(
@@ -122,18 +146,34 @@ impl Store {
         fence: &StopFence,
         work: impl FnOnce(&Kernel, &mut Cx<'_, SqliteSnapshot>) -> Result<AtomicBatch> + Send + 'static,
     ) -> Result<CommitReceipt> {
-        let batch = self.plan(admission, deadline, None, work).await?;
+        self.commit_fenced_phased(admission, deadline, fence, work)
+            .await
+            .map_err(FencedCommitError::into_error)
+    }
+    /// Like `commit_fenced`, preserving whether a failure happened strictly
+    /// before writer submission (`BeforeSubmit`) or after (`AfterSubmit`).
+    pub(crate) async fn commit_fenced_phased(
+        &self,
+        admission: Admission,
+        deadline: &Deadline,
+        fence: &StopFence,
+        work: impl FnOnce(&Kernel, &mut Cx<'_, SqliteSnapshot>) -> Result<AtomicBatch> + Send + 'static,
+    ) -> std::result::Result<CommitReceipt, FencedCommitError> {
+        let batch = self
+            .plan(admission, deadline, None, work)
+            .await
+            .map_err(FencedCommitError::BeforeSubmit)?;
         #[cfg(feature = "remote")]
         if let Some(permit) = fence
             && matches!(batch.admission.actor, se_store::Actor::Remote(_))
         {
             return self
-                .submit_lifecycle_fenced(batch, deadline, Some(permit.clone()), None)
+                .submit_lifecycle_fenced_phased(batch, deadline, Some(permit.clone()), None)
                 .await;
         }
         #[cfg(not(feature = "remote"))]
         let _ = fence;
-        self.submit_unpermitted(batch, deadline).await
+        self.submit_unpermitted_phased(batch, deadline).await
     }
     pub(crate) async fn commit_with_policy_fence(
         &self,
@@ -192,16 +232,27 @@ impl Store {
         permit: StopFence,
         policy_fence: Option<LaunchPolicyFence>,
     ) -> Result<CommitReceipt> {
+        self.submit_lifecycle_fenced_phased(batch, deadline, permit, policy_fence)
+            .await
+            .map_err(FencedCommitError::into_error)
+    }
+    pub(crate) async fn submit_lifecycle_fenced_phased(
+        &self,
+        batch: AtomicBatch,
+        deadline: &Deadline,
+        permit: StopFence,
+        policy_fence: Option<LaunchPolicyFence>,
+    ) -> std::result::Result<CommitReceipt, FencedCommitError> {
         let request = batch.request.as_ref().ok_or_else(|| {
-            se_core::scope::unreadable(
+            FencedCommitError::BeforeSubmit(se_core::scope::unreadable(
                 "lifecycle commit",
                 "a retained phase request key is required",
-            )
+            ))
         })?;
         let identity =
             super::WriteIdentity::request(request.intent.operation, Some(request.key.clone()));
         self.writer_env()
-            .lifecycle(batch, identity, deadline, permit, policy_fence)
+            .lifecycle_phased(batch, identity, deadline, permit, policy_fence)
             .await
     }
     /// Capture uses the store's immutable session/provider/native-turn identity,

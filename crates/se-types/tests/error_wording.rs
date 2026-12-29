@@ -177,3 +177,88 @@ fn error_committed_override_and_catalog_honesty() -> Result<(), Box<dyn std::err
     assert_eq!(Code::Cancelled.committed(), ErrorCommitted::Unknown);
     Ok(())
 }
+
+#[test]
+fn state_conflict_stop_conflict_round_trips_and_omits_when_absent()
+-> Result<(), Box<dyn std::error::Error>> {
+    use se_types::{ErrorCommitted, ErrorEnvelope, SessionId, StopConflict, StopConflictReason};
+
+    let plain = ErrorEnvelope::new(
+        ErrorBody::new(Detail::StateConflict(details::StateConflict {
+            subject: "demo".into(),
+            reason: "busy".into(),
+            next_step: "retry".into(),
+            stop_conflict: None,
+        }))
+        .with_committed(ErrorCommitted::No),
+        &RenderCx::default(),
+    )?;
+    let plain_json = serde_json::to_value(&plain)?;
+    assert!(
+        plain_json["detail"].get("stop_conflict").is_none(),
+        "absent stop_conflict must be omitted: {plain_json}"
+    );
+    let legacy_wire = r#"{
+        "schema": "se.error/v1",
+        "code": "state-conflict",
+        "detail": { "subject": "demo", "reason": "busy", "next_step": "retry" },
+        "class": "conflict",
+        "exit": 1,
+        "committed": "no",
+        "message": "State conflict demo: busy",
+        "remedy": { "text": "retry", "command": null }
+    }"#;
+    let decoded_legacy: ErrorEnvelope = serde_json::from_str(legacy_wire)?;
+    assert_eq!(decoded_legacy.body().detail(), plain.body().detail());
+
+    let session = SessionId::from_parts(1_700_000_000_000, [0x42; 10])?;
+    let at_work = ErrorEnvelope::new(
+        ErrorBody::new(Detail::StateConflict(details::StateConflict {
+            subject: "agent.stop".into(),
+            reason: format!("session {session} is at work: active turn in progress"),
+            next_step: "Wait until idle.".into(),
+            stop_conflict: Some(Box::new(StopConflict {
+                reason: StopConflictReason::AtWork,
+                session_id: Some(session.clone()),
+            })),
+        }))
+        .with_committed(ErrorCommitted::No),
+        &RenderCx::default(),
+    )?;
+    let wire = serde_json::to_value(&at_work)?;
+    assert_eq!(wire["code"], "state-conflict");
+    assert_eq!(wire["committed"], "no");
+    assert_eq!(wire["detail"]["stop_conflict"]["reason"], "at_work");
+    assert_eq!(
+        wire["detail"]["stop_conflict"]["session_id"],
+        session.as_str()
+    );
+    let back: ErrorEnvelope = serde_json::from_value(wire)?;
+    assert_eq!(back.body().detail(), at_work.body().detail());
+    assert_eq!(back.committed(), ErrorCommitted::No);
+
+    let another = ErrorEnvelope::new(
+        ErrorBody::new(Detail::StateConflict(details::StateConflict {
+            subject: "agent.stop".into(),
+            reason: "no recorded session".into(),
+            next_step: "Inspect agent.".into(),
+            stop_conflict: Some(Box::new(StopConflict {
+                reason: StopConflictReason::AnotherSession,
+                session_id: None,
+            })),
+        }))
+        .with_committed(ErrorCommitted::No),
+        &RenderCx::default(),
+    )?;
+    let another_json = serde_json::to_value(&another)?;
+    assert_eq!(
+        another_json["detail"]["stop_conflict"]["reason"],
+        "another_session"
+    );
+    assert!(
+        another_json["detail"]["stop_conflict"]
+            .get("session_id")
+            .is_none()
+    );
+    Ok(())
+}

@@ -20,6 +20,17 @@ pub mod binding {
         pub capture_failure: Option<SeError>,
     }
 
+    /// Non-consuming live activity state used by conditional `agent.stop` (`if_idle`).
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum LiveIdle {
+        /// Confirmed idle right now (no active turn, no pending approval/form, no stream failure).
+        Idle,
+        /// Confirmed at work, with a short factual cause.
+        AtWork(&'static str),
+        /// Activity cannot be proved idle (attended terminal, unreadable state, or failed stream).
+        Uncertain(&'static str),
+    }
+
     #[derive(Clone, Copy)]
     pub enum Signal {
         Interrupt,
@@ -87,6 +98,14 @@ pub mod binding {
         fn provider(&self) -> se_types::Provider;
         fn arm(&self, wake: &Arc<Notify>) -> se_types::Result<()>;
         fn observe(&self, capture: bool) -> Observation;
+        fn live_idle(&self) -> LiveIdle;
+        /// Atomically verify idle state and latch a conditional stop so late
+        /// provider turns do not get interrupted if stop admission commits.
+        fn try_latch_idle_stop(&self) -> LiveIdle {
+            self.live_idle()
+        }
+        /// Clear a conditional-stop latch if stop admission rolled back.
+        fn release_idle_stop_latch(&self) {}
         fn stop_policy(&self) -> StopPolicy;
         fn start_initial(&self, _cx: crate::CallContext) -> crate::HostFuture<'_, ()> {
             Box::pin(async { Ok(()) })
@@ -397,6 +416,21 @@ impl HarnessBinding {
     #[cfg(feature = "listener")]
     pub fn observe(&self, capture: bool) -> binding::Observation {
         self.value.observe(capture)
+    }
+
+    #[cfg(feature = "listener")]
+    pub fn live_idle(&self) -> binding::LiveIdle {
+        self.value.live_idle()
+    }
+
+    #[cfg(feature = "listener")]
+    pub fn try_latch_idle_stop(&self) -> binding::LiveIdle {
+        self.value.try_latch_idle_stop()
+    }
+
+    #[cfg(feature = "listener")]
+    pub fn release_idle_stop_latch(&self) {
+        self.value.release_idle_stop_latch();
     }
 
     #[cfg(feature = "listener")]

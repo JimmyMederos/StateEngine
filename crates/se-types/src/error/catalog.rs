@@ -80,7 +80,7 @@ codes! {
     IntegrationConflict => ("integration-conflict", Conflict, No) { path: String, entry: String } => "you changed {entry} in {path}; StateEngine won't overwrite it", "keep it, or delete the entry and → `se doctor --fix CHECK-ID`";
     LaunchInFlight => ("launch-in-flight", Conflict, No) { agent: AgentId, launch_id: LaunchId } => "{agent} is already being launched", "retry";
     RevisionConflict => ("revision-conflict", Conflict, No) { entity: String, expected: String, current: String } => "{entity} changed (you had revision {expected}, now {current})", "reread: → `se working-state`";
-    StateConflict => ("state-conflict", Conflict, Unknown) { subject: String, reason: String, next_step: String } => "State conflict {subject}: {reason}", "{next_step}";
+    StateConflict => ("state-conflict", Conflict, Unknown) { subject: String, reason: String, next_step: String, #[serde(default, skip_serializing_if = "Option::is_none")] stop_conflict: Option<Box<StopConflict>> } => "State conflict {subject}: {reason}", "{next_step}";
     AtlasIndexing => ("atlas-indexing", Incomplete, No) { indexed: u64, total: u64 } => "index is {indexed}/{total} files; results may be partial", "retry later";
     AtlasNoSuchFolder => ("atlas-no-such-folder", Incomplete, No) { path: String } => "there is no folder or file `{path}` in this project, so nothing was searched", "Check its spelling; it is read from the project's own folder.";
     AtlasParseFailed => ("atlas-parse-failed", Incomplete, No) { path: String, language: String, reason: String } => "Atlas couldn't parse {path} ({language}): {reason}", "Results for this file use bounded text search. Run `se doctor` and include this diagnostic when reporting the problem.";

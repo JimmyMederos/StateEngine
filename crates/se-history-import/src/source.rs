@@ -41,6 +41,7 @@ fn changed() -> SeError {
         subject:"Node history source".into(),
         reason:"its native identity or already consumed byte prefix changed; the original checkpoint is retained".into(),
         next_step:"Restore the original source copy, or select a separately preserved source incarnation; do not reset its import cursor.".into(),
+        stop_conflict: None,
     }))
 }
 impl SourceFile {

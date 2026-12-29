@@ -85,6 +85,9 @@ impl DriverSession {
     pub fn observe(&self) -> Result<Observation> {
         forward_sync!(self, observe())
     }
+    pub fn live_idle(&self) -> crate::harness::binding::LiveIdle {
+        forward_sync!(self, live_idle())
+    }
     pub fn context(&self) -> Result<Option<crate::harness::context_usage::ContextUsage>> {
         forward_sync!(self, context())
     }

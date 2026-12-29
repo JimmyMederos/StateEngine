@@ -44,6 +44,7 @@ pub(super) fn decode(
                         .map_err(|_| SeError::invalid("expected-session", "a canonical session ID"))
                 })
                 .transpose()?,
+            if_idle: flag(m, "if_idle"),
             idempotency_key: key()?,
             owner_agent: if flag(m, "all") {
                 None

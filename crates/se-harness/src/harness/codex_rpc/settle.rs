@@ -10,20 +10,38 @@ use tokio::time::{Instant, sleep_until};
 /// Cap the time spent settling before a resume falls back to a fork.
 const SETTLE_BOUND: Duration = Duration::from_secs(5);
 
-/// Interrupt running turns, reserving half the deadline to clean terminals
-/// owned by the shared server. Native process exit cannot witness that cleanup.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum InterruptPolicy {
+    Interrupt,
+    Skip,
+}
+impl InterruptPolicy {
+    pub(super) fn from_latched(latched: bool) -> Self {
+        if latched { Self::Skip } else { Self::Interrupt }
+    }
+}
+
+/// Settle a thread on the shared server before closing the host's connection.
+/// Unless `InterruptPolicy::Skip` is set (conditional idle-stop latch), interrupt
+/// running turns while reserving half the deadline to clean background terminals.
 pub(super) async fn end_work(
     binding: &Binding,
     thread: &str,
     until: Instant,
     generation: se_types::Generation,
+    policy: InterruptPolicy,
 ) -> Result<()> {
-    let interrupts = until - until.saturating_duration_since(Instant::now()) / 2;
-    let interrupted = crate::codex_endpoint::turns::interrupt_turns(thread, |method, params| {
-        ask(binding, method, params, interrupts, generation)
-    })
-    .await;
-    let interrupted_late = Instant::now() >= interrupts;
+    let (interrupted, interrupted_late) = match policy {
+        InterruptPolicy::Interrupt => {
+            let interrupts = until - until.saturating_duration_since(Instant::now()) / 2;
+            let result = crate::codex_endpoint::turns::interrupt_turns(thread, |method, params| {
+                ask(binding, method, params, interrupts, generation)
+            })
+            .await;
+            (result, Instant::now() >= interrupts)
+        }
+        InterruptPolicy::Skip => (Ok(()), false),
+    };
     ask(
         binding,
         "thread/backgroundTerminals/clean",
@@ -64,7 +82,16 @@ pub(super) async fn settle(
             None if first && reply.is_err() => return Resumable::Thread, // Resume reports the refusal.
             Some("active") if first => {
                 // Terminal cleanup failure does not prevent the thread settling.
-                drop(end_work(binding, thread, until, generation).await);
+                drop(
+                    end_work(
+                        binding,
+                        thread,
+                        until,
+                        generation,
+                        InterruptPolicy::Interrupt,
+                    )
+                    .await,
+                );
                 first = false;
             }
             Some("active") => {
@@ -85,6 +112,7 @@ pub(super) fn fork_refused(reason: &str) -> SeError {
                 "the thread is still loaded in the login's shared Codex app-server after a failed or unfinished turn, so it cannot take this launch's credentials, and continuing it as a fork failed: {reason}"
             ),
             next_step: "Launch without --resume to start a fresh conversation. To resume this one, first make sure the login's shared Codex app-server has stopped: run se down in the StateEngine home that started it and wait for it to finish; if StateEngine did not start it, ask whoever runs it to confirm it has stopped. Then resume.".into(),
+            stop_conflict: None,
         },
     ))
 }
@@ -209,6 +237,7 @@ impl Binding {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use crate::harness::binding::LiveIdle;
     use std::{
         collections::VecDeque,
         sync::atomic::{AtomicU32, Ordering},
@@ -227,7 +256,10 @@ pub(super) mod tests {
         failing_closes: u32,
         /// End the output during the first close.
         end_in_close: bool,
+        /// Report a late in-progress turn on `thread/turns/list`.
+        in_progress_turn: bool,
         closes: AtomicU32,
+        interrupt_calls: AtomicU32,
     }
 
     impl Server {
@@ -245,9 +277,14 @@ pub(super) mod tests {
         fn answer(&self, frame: &[u8]) -> Result<()> {
             let request: Value = serde_json::from_slice(frame).map_err(native_error)?;
             let id = &request["id"];
-            let clean = request["method"] == "thread/backgroundTerminals/clean";
-            self.say(&if clean && self.refuse_clean {
+            let method = request["method"].as_str().unwrap_or("");
+            if method == "turn/interrupt" {
+                self.interrupt_calls.fetch_add(1, Ordering::Relaxed);
+            }
+            self.say(&if method == "thread/backgroundTerminals/clean" && self.refuse_clean {
                 json!({"id": id, "error": {"code": -32000, "message": "busy"}})
+            } else if method == "thread/turns/list" && self.in_progress_turn {
+                json!({"id": id, "result": {"data": [{"id": "turn-late", "status": "inProgress"}]}})
             } else {
                 json!({"id": id, "result": {"data": []}})
             })
@@ -451,6 +488,33 @@ pub(super) mod tests {
             .await?;
             assert!(connected.stop().await.is_err());
             assert!(connected.after_reading().await?.failure.is_some());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn latched_conditional_stop_never_sends_turn_interrupt_even_with_in_progress_turn() -> Check {
+        run(async {
+            let latched = Connected::to(Server {
+                in_progress_turn: true,
+                ..Server::default()
+            })
+            .await?;
+            assert_eq!(latched.held.try_latch_idle_stop(), LiveIdle::Idle);
+            assert!(latched.stop().await?.requested);
+            assert_eq!(latched.server.interrupt_calls.load(Ordering::Relaxed), 0);
+            latched.server.push(StreamRead::Eof)?;
+            assert!(latched.after_reading().await?.failure.is_none());
+
+            let unlatched = Connected::to(Server {
+                in_progress_turn: true,
+                ..Server::default()
+            })
+            .await?;
+            assert!(unlatched.stop().await?.requested);
+            assert_eq!(unlatched.server.interrupt_calls.load(Ordering::Relaxed), 1);
+            unlatched.server.push(StreamRead::Eof)?;
+            assert!(unlatched.after_reading().await?.failure.is_none());
             Ok(())
         })
     }

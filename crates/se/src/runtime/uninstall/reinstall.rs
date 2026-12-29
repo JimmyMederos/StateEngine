@@ -24,6 +24,7 @@ pub(crate) fn remove_for_reinstall(
             subject: "installation replacement".into(),
             reason: format!("Owned installation removal is incomplete: {report:?}"),
             next_step: "Preserve the reported paths, resolve the named refusal, and retry this current archive's installer. Retained data was not removed".into(),
+            stop_conflict: None,
         })));
     }
     let lease = lease.ok_or_else(|| {
@@ -65,6 +66,7 @@ pub(super) fn prepare_custody(
                         "Remove '{}' if no replacement is in progress, then retry the installer",
                         path.display()
                     ),
+                    stop_conflict: None,
                 }))
             })?;
         if custody.schema != "stateengine-install-replace/v1" || custody.owner != plan.owner() {
@@ -76,6 +78,7 @@ pub(super) fn prepare_custody(
                         "Remove '{}' if no replacement is in progress, then retry the installer",
                         path.display()
                     ),
+                    stop_conflict: None,
                 },
             )));
         }

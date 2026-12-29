@@ -50,11 +50,21 @@ pub(super) async fn drain(
                     frames.push(&bytes, &binding);
                 }
             }
-            Ok(StreamRead::Eof | StreamRead::Failed { .. }) => return,
+            Ok(StreamRead::Eof | StreamRead::Failed { .. }) => {
+                if stream == ProviderStream::Output {
+                    binding.completion.mark_stream_ended();
+                }
+                return;
+            }
             // Only this loop's own day-long idle bound re-arms the read; any
             // other failure ends the drain instead of spinning on it.
             Err(error) if matches!(error.body.detail(), se_types::Detail::DeadlineExceeded(_)) => {}
-            Err(_) => return,
+            Err(_) => {
+                if stream == ProviderStream::Output {
+                    binding.completion.mark_stream_ended();
+                }
+                return;
+            }
         }
     }
 }

@@ -142,6 +142,17 @@ impl<'a> WriterEnv<'a> {
         deadline: &Deadline,
         mode: Submission,
     ) -> impl FnOnce() -> Result<Observer> + Send + 'static {
+        self.job_phased(batch, submitted, deadline, mode, None)
+    }
+
+    fn job_phased(
+        self,
+        batch: AtomicBatch,
+        submitted: WriteIdentity,
+        deadline: &Deadline,
+        mode: Submission,
+        enqueued: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> impl FnOnce() -> Result<Observer> + Send + 'static {
         let Self {
             blocking,
             writer,
@@ -187,10 +198,16 @@ impl<'a> WriterEnv<'a> {
                 }
                 submitted.store_error(error)
             };
+            if let Some(flag) = &enqueued {
+                flag.store(true, std::sync::atomic::Ordering::Release);
+            }
             let (result, witness) = mode.enqueue(&writer, batch, map_error);
             let completion = match result {
                 Ok(completion) => completion,
                 Err(error) => {
+                    if let Some(flag) = &enqueued {
+                        flag.store(false, std::sync::atomic::Ordering::Release);
+                    }
                     pending.failed_attempt(&submitted)?;
                     return Err(if lifecycle || effects.is_none() {
                         error
@@ -224,19 +241,47 @@ impl<'a> WriterEnv<'a> {
         permit: super::store::StopFence,
         policy: Option<super::store::LaunchPolicyFence>,
     ) -> Result<CommitReceipt> {
+        self.lifecycle_phased(batch, identity, deadline, permit, policy)
+            .await
+            .map_err(super::store::FencedCommitError::into_error)
+    }
+
+    /// Submit a lifecycle batch while distinguishing failures strictly before
+    /// SQLite writer admission (`BeforeSubmit`) from post-admission outcomes
+    /// (`AfterSubmit`).
+    pub(super) async fn lifecycle_phased(
+        self,
+        batch: AtomicBatch,
+        identity: WriteIdentity,
+        deadline: &Deadline,
+        permit: super::store::StopFence,
+        policy: Option<super::store::LaunchPolicyFence>,
+    ) -> std::result::Result<CommitReceipt, super::store::FencedCommitError> {
+        use super::store::FencedCommitError;
         let pool = self.blocking;
-        let job = self.job(
+        let slot = pool
+            .admit_owned(deadline)
+            .await
+            .map_err(FencedCommitError::BeforeSubmit)?;
+        let enqueued = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let job = self.job_phased(
             batch,
             identity.clone(),
             deadline,
             Submission::Lifecycle(permit, policy.map(Box::new)),
+            Some(Arc::clone(&enqueued)),
         );
-        let observer = pool.run_owned(deadline, job).await?;
+        let observer = pool.run_admitted_owned(slot, job).await.map_err(|err| {
+            if enqueued.load(std::sync::atomic::Ordering::Acquire) {
+                FencedCommitError::AfterSubmit(err)
+            } else {
+                FencedCommitError::BeforeSubmit(err)
+            }
+        })?;
         // Supervisors keep waiting beyond the client's clock.
-        finish(
-            &identity,
-            joined(&identity, "lifecycle completion observer", observer.await)?,
-        )
+        let outcome = joined(&identity, "lifecycle completion observer", observer.await)
+            .map_err(FencedCommitError::AfterSubmit)?;
+        finish(&identity, outcome).map_err(FencedCommitError::AfterSubmit)
     }
 
     /// A retained waiter needs an authoritative witness even if the observer

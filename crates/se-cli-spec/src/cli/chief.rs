@@ -183,6 +183,7 @@ pub(super) fn decode(
         "chief.stop" => AnyOp::ChiefStop(ChiefStop(AgentStop {
             target_agent_id: None,
             expected_session_id: None,
+            if_idle: false,
             idempotency_key: key()?,
             owner_agent: None,
             all: false,

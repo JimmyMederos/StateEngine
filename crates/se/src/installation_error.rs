@@ -10,6 +10,7 @@ pub(crate) fn map(
             subject: format!("installation lock {}", error.path.display()),
             reason: "Native installation custody is contended by another operation".into(),
             next_step: "Wait for that operation to finish, then retry the same command; keep the lock file in place".into(),
+            stop_conflict: None,
         }));
         value.body = value.body.with_retry(Retry::AfterReread);
         value

@@ -163,6 +163,7 @@ fn execute_session_activity(
                         subject: "session_activity".into(),
                         reason: "the active external session changed or ended before activity was recorded".into(),
                         next_step: "Inspect the agent's active external seat (`external.list` or `agent.show`) to obtain its current session_id before retrying.".into(),
+                        stop_conflict: None,
                     },
                 ))
                 .with_committed(se_types::ErrorCommitted::No)

@@ -58,6 +58,7 @@ pub(crate) fn retired_agent_refusal(op: &str) -> SeError {
             subject: op.into(),
             reason: "this temporary agent is retired".into(),
             next_step: "This temporary agent is retired; export its history with se handoff export --from <agent> or start a new helper with se delegate --task <task> --handoff-from <agent>.".into(),
+            stop_conflict: None,
         },
     ))
     .with_committed(se_types::ErrorCommitted::No)
@@ -101,6 +102,7 @@ fn refuse_expired(
                 subject: "agent.launch".into(),
                 reason: "the agent's launch lifetime has expired".into(),
                 next_step: "Start a new child for this work.".into(),
+                stop_conflict: None,
             }))
             .with_committed(se_types::ErrorCommitted::No),
         );

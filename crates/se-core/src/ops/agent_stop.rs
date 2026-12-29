@@ -18,6 +18,9 @@ pub struct AgentStop {
     /// Refuse the stop with `state-conflict` unless this exact session is the target's session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_session_id: Option<SessionId>,
+    /// Refuse the stop with `state-conflict` unless the target session is currently idle.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub if_idle: bool,
     pub idempotency_key: IdempotencyKey,
     #[serde(skip)]
     #[schemars(skip)]
@@ -38,11 +41,18 @@ impl Validate for AgentStop {
             && (self.release
                 || self.owner_agent.is_some()
                 || self.target_agent_id.is_some()
-                || self.expected_session_id.is_some())
+                || self.expected_session_id.is_some()
+                || self.if_idle)
         {
             return Err(SeError::invalid(
                 "stop selection",
-                "one target, or --all without --release or --expected-session",
+                "one target, or --all without --release, --expected-session or --if-idle",
+            ));
+        }
+        if self.release && self.if_idle {
+            return Err(SeError::invalid(
+                "stop selection",
+                "--if-idle cannot be combined with --release",
             ));
         }
         Ok(())
@@ -132,4 +142,106 @@ pub struct StopResult {
     pub capture: Option<StopCapture>,
     pub resume: Option<StopResume>,
     pub stops: Option<Vec<AgentStopResult>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ops::stop_plan;
+    use se_types::{Code, Detail, ErrorCommitted, StopConflictReason};
+
+    fn sample_stop() -> Result<AgentStop> {
+        Ok(AgentStop {
+            target_agent_id: None,
+            expected_session_id: None,
+            if_idle: false,
+            idempotency_key: IdempotencyKey::new("stop-key")?,
+            owner_agent: Some("worker".into()),
+            all: false,
+            release: false,
+        })
+    }
+
+    #[test]
+    fn if_idle_serde_omits_false_and_schema_exposes_field() -> Result<()> {
+        let default_stop = sample_stop()?;
+        let wire = serde_json::to_value(&default_stop)
+            .map_err(|e| SeError::invalid("serialize", &e.to_string()))?;
+        assert!(
+            wire.get("if_idle").is_none(),
+            "false must omit field: {wire}"
+        );
+        let back: AgentStop = serde_json::from_value(wire)
+            .map_err(|e| SeError::invalid("deserialize", &e.to_string()))?;
+        assert!(!back.if_idle);
+
+        let mut idle_stop = sample_stop()?;
+        idle_stop.if_idle = true;
+        let idle_wire = serde_json::to_value(&idle_stop)
+            .map_err(|e| SeError::invalid("serialize", &e.to_string()))?;
+        assert_eq!(idle_wire["if_idle"], true);
+        let idle_back: AgentStop = serde_json::from_value(idle_wire)
+            .map_err(|e| SeError::invalid("deserialize", &e.to_string()))?;
+        assert!(idle_back.if_idle);
+
+        let schema = serde_json::to_value(schemars::schema_for!(AgentStop))
+            .map_err(|e| SeError::invalid("schema", &e.to_string()))?;
+        assert!(
+            schema["properties"].get("if_idle").is_some(),
+            "schema missing if_idle: {schema}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn if_idle_validation_rejects_all_and_release() -> Result<()> {
+        let mut single = sample_stop()?;
+        single.if_idle = true;
+        single.validate()?;
+
+        let mut all_idle = sample_stop()?;
+        all_idle.owner_agent = None;
+        all_idle.all = true;
+        all_idle.if_idle = true;
+        assert!(all_idle.validate().is_err());
+
+        let mut release_idle = sample_stop()?;
+        release_idle.release = true;
+        release_idle.if_idle = true;
+        assert!(release_idle.validate().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn stop_conflict_builders_set_committed_no_and_structured_detail() -> Result<()> {
+        let session = SessionId::from_parts(1_700_000_000_000, [0x33; 10])?;
+        let busy =
+            stop_plan::stop_at_work_conflict(Some(session.clone()), "active turn in progress");
+        assert_eq!(busy.code(), Code::StateConflict);
+        assert_eq!(busy.committed(), ErrorCommitted::No);
+        let Detail::StateConflict(detail) = busy.body.detail() else {
+            return Err(SeError::invalid("detail", "StateConflict"));
+        };
+        let conflict = detail
+            .stop_conflict
+            .as_deref()
+            .ok_or_else(|| SeError::invalid("stop_conflict", "present"))?;
+        assert_eq!(conflict.reason, StopConflictReason::AtWork);
+        assert_eq!(conflict.session_id.as_ref(), Some(&session));
+
+        let other =
+            stop_plan::expected_session_conflict("different session", Some(session.clone()));
+        assert_eq!(other.code(), Code::StateConflict);
+        assert_eq!(other.committed(), ErrorCommitted::No);
+        let Detail::StateConflict(detail) = other.body.detail() else {
+            return Err(SeError::invalid("detail", "StateConflict"));
+        };
+        let conflict = detail
+            .stop_conflict
+            .as_deref()
+            .ok_or_else(|| SeError::invalid("stop_conflict", "present"))?;
+        assert_eq!(conflict.reason, StopConflictReason::AnotherSession);
+        assert_eq!(conflict.session_id.as_ref(), Some(&session));
+        Ok(())
+    }
 }

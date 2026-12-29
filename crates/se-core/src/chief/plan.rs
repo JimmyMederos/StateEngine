@@ -150,6 +150,7 @@ fn conflict(subject: &str, reason: String, next_step: &str) -> SeError {
         subject: subject.into(),
         reason,
         next_step: next_step.into(),
+        stop_conflict: None,
     }))
     .with_committed(se_types::ErrorCommitted::No)
 }

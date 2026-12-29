@@ -63,6 +63,8 @@ pub(super) struct Job {
     /// Immutable metadata shared with Work; pending replies never wait on its lock.
     pending: Mutex<Option<Arc<PendingLaunch>>>,
     pub state: Arc<AsyncMutex<JobState>>,
+    pub fresh_launch: bool,
+    pub provider_recovering: AtomicBool,
     pub ready: watch::Sender<Reply>,
     pub settled: AtomicBool,
     pub progress: watch::Sender<()>,
@@ -98,6 +100,11 @@ impl Job {
                 owned::Launch::Recovered | owned::Launch::RecoverProvider => None,
             }),
             wake: work.wake.clone(),
+            fresh_launch: matches!(work.launch, owned::Launch::Fresh(_)),
+            provider_recovering: AtomicBool::new(matches!(
+                work.launch,
+                owned::Launch::RecoverProvider
+            )),
             state: Arc::new(AsyncMutex::new(JobState::Active(Box::new(work)))),
             ready: watch::channel(None).0,
             settled: AtomicBool::new(false),
@@ -720,6 +727,7 @@ mod tests {
                 lifecycle: plan.lifecycle,
             }),
             expected_session_id: None,
+            if_idle: false,
         };
         let stop = StopPlan {
             input: serde_json::from_value(

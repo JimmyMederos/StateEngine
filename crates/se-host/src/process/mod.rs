@@ -361,6 +361,24 @@ impl LaunchCoordinator {
             .await
     }
 
+    /// Non-blocking acquisition of the per-agent launch/takeover lock, used by
+    /// `agent.stop` (`if_idle: true`) so an in-flight launch or takeover refuses
+    /// immediately without waiting or deadlocking.
+    pub(super) fn try_lock_agent_launch(
+        &self,
+        project: &se_types::ProjectId,
+        agent: &se_types::AgentId,
+    ) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>> {
+        let lock = {
+            let mut locks = self.agent_launch_locks.lock().map_err(|_| {
+                se_core::scope::unreadable("agent launch lock", "coordinator lock poisoned")
+            })?;
+            locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+            Arc::clone(locks.entry((project.clone(), agent.clone())).or_default())
+        };
+        Ok(lock.try_lock_owned().ok())
+    }
+
     /// Own one delegation request from creation through first launch and any
     /// cleanup, so a same-request caller never continues a worker its creator
     /// is still starting or retiring. Requests are namespaced like the store's
@@ -572,6 +590,7 @@ fn settling(subject: &str, reason: &str, next_step: &str) -> se_types::SeError {
             subject: subject.into(),
             reason: reason.into(),
             next_step: next_step.into(),
+            stop_conflict: None,
         },
     ))
     .with_retry(se_types::Retry::After(std::time::Duration::from_secs(1)))
