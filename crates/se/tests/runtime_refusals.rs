@@ -118,6 +118,111 @@ fn pre_init_command_names_setup_and_resolved_home() -> Check {
     }
     Ok(())
 }
+fn stopped_home() -> Result<Fixture, Box<dyn std::error::Error>> {
+    let f = Fixture::new()?;
+    let home = &f.options.state_directory;
+    let repo = f.home.join("repository");
+    std::fs::create_dir(&repo)?;
+    let image = Path::new(env!("CARGO_BIN_EXE_se"));
+    checked(
+        command(image, home, true)
+            .args(["init", "--repo"])
+            .arg(repo)
+            .output_executable()?,
+    )?;
+    checked(command(image, home, true).arg("down").output_executable()?)?;
+    assert!(home.join("state.db").is_file());
+    assert!(!home.join("endpoint.json").try_exists()?);
+    Ok(f)
+}
+
+fn refused_start(home: &Path, args: &[&str], code: &str) -> Check {
+    use std::{
+        fs,
+        process::Stdio,
+        time::{Duration, Instant},
+    };
+
+    // A detached child that refuses and exits would also leave the lease free.
+    // Startup logs distinguish that case from refusal before launch.
+    let logs = || -> std::io::Result<std::collections::BTreeSet<_>> {
+        let mut paths = std::collections::BTreeSet::new();
+        for entry in fs::read_dir(home)? {
+            let name = entry?.file_name();
+            if name.to_string_lossy().starts_with("runtime-startup-") {
+                paths.insert(name);
+            }
+        }
+        Ok(paths)
+    };
+    let before = logs()?;
+    let mut child = command(Path::new(env!("CARGO_BIN_EXE_se")), home, true)
+        .args(args)
+        .env("SE_STARTUP_LOG", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn_executable()?;
+    let until = Instant::now() + Duration::from_secs(10);
+    while child.try_wait()?.is_none() {
+        if Instant::now() >= until {
+            child.kill()?;
+            child.wait()?;
+            return Err(format!("{args:?} did not refuse promptly").into());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let output = child.wait_with_output()?;
+    if home.join("endpoint.json").try_exists()? {
+        // A regression can leave an unreachable detached host. Restore this
+        // fixture's original key and shut it down before reporting failure.
+        let key = home.join("credential");
+        if key.try_exists()? {
+            fs::remove_file(&key)?;
+        }
+        fs::rename(home.join("saved-credential"), key)?;
+        checked(
+            command(Path::new(env!("CARGO_BIN_EXE_se")), home, true)
+                .arg("down")
+                .output_executable()?,
+        )?;
+        return Err(format!("{args:?} published a host endpoint").into());
+    }
+    let error = value(&output)?;
+    assert!(!output.status.success(), "{args:?}: {error}");
+    assert_eq!(error["code"], code, "{args:?}: {error}");
+    assert_eq!(error["committed"], "no", "{args:?}: {error}");
+    assert!(!home.join("endpoint.json").try_exists()?);
+    fs::File::open(home.join("runtime.lock"))?.try_lock()?;
+    assert_eq!(logs()?, before, "{args:?} entered host startup");
+    Ok(())
+}
+
+#[test]
+fn missing_credential_refuses_explicit_and_automatic_start() -> Check {
+    let f = stopped_home()?;
+    let home = &f.options.state_directory;
+    std::fs::rename(home.join("credential"), home.join("saved-credential"))?;
+    for args in [&["up"][..], &["up", "--foreground"], &["chief", "status"]] {
+        refused_start(home, args, "credential-missing")?;
+        assert!(!home.join("credential").try_exists()?);
+    }
+    Ok(())
+}
+
+#[test]
+fn truncated_credential_refuses_explicit_and_automatic_start_without_replacement() -> Check {
+    let f = stopped_home()?;
+    let home = &f.options.state_directory;
+    let path = home.join("credential");
+    std::fs::copy(&path, home.join("saved-credential"))?;
+    std::fs::write(&path, [7; 10])?;
+    for args in [&["up"][..], &["up", "--foreground"], &["chief", "status"]] {
+        refused_start(home, args, "source-unreadable")?;
+        assert!(std::fs::read(&path)? == [7; 10]);
+    }
+    Ok(())
+}
+
 /// Protects: uninstall itself verifies shutdown of an actual live host with empty process inventory, then removes installation bytes while retaining user work, history and credentials.
 #[cfg(any(target_os = "linux", windows))]
 #[test]

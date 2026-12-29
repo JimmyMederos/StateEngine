@@ -151,6 +151,7 @@ pub(super) fn endpoint_with_origin(
                     refuse_inside_agent_job(cx)?;
                 }
                 let machine = super::identity::require_machine(files)?;
+                super::credential::check_start(files)?;
                 // Explicit callers size their own bound. An automatic start is the
                 // only point a command pays for the migration probe.
                 if origin == StartupOrigin::Automatic && migrating.is_none() {

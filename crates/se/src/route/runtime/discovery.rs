@@ -81,6 +81,19 @@ pub(super) fn after_recovery(
             retained.retained
         ),
     };
+    if credential::refusal(&error).is_some() {
+        let mut error = error;
+        if let Ok(mut remedy) = error.body.remedy(&se_types::RenderCx::default()) {
+            if !remedy.text.ends_with(['.', '!', '?']) {
+                remedy.text.push('.');
+            }
+            remedy.text.push_str(&format!(
+                " The stale endpoint was retained as {retained_path}."
+            ));
+            error.body = error.body.with_remedy(remedy);
+        }
+        return error;
+    }
     SeError::new(se_types::Detail::StateConflict(se_types::details::StateConflict {
         subject: cx.home.display().to_string(),
         reason: format!("Retained stale endpoint {} as {retained_path}, but the runtime startup response could not be completed: {error}", cx.home.join("endpoint.json").display()),

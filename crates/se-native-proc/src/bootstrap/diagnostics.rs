@@ -22,13 +22,23 @@ impl RuntimeStartupStderr {
     /// text keeps every continuation line indented, so neither it nor earlier
     /// stderr output can start the final record; only the frame itself can.
     pub fn reports_stage(&self, stage: &str) -> bool {
-        let Some(text) = self.bytes.strip_suffix(b"\n") else {
-            return false;
-        };
-        text.split(|byte| *byte == b'\n')
-            .rev()
-            .find(|line| !line.starts_with(CONTINUATION.as_bytes()))
-            .is_some_and(|frame| frame.starts_with(format!("[{stage}] ").as_bytes()))
+        self.stage_payload(stage).is_some()
+    }
+
+    /// Decode only the final frame, undoing the indentation from `public_line`.
+    pub fn stage_payload(&self, stage: &str) -> Option<String> {
+        let text = String::from_utf8_lossy(self.bytes.strip_suffix(b"\n")?);
+        let mut lines = Vec::new();
+        for line in text.rsplit('\n') {
+            if let Some(continuation) = line.strip_prefix(CONTINUATION) {
+                lines.push(continuation);
+            } else {
+                lines.push(line.strip_prefix(&format!("[{stage}] "))?);
+                lines.reverse();
+                return Some(lines.join("\n"));
+            }
+        }
+        None
     }
 }
 
@@ -196,4 +206,21 @@ pub(super) fn public_line(stage: &str, refusal: &str) -> ProcResult<Vec<u8>> {
     text.push_str(&body[start..]);
     text.push('\n');
     Ok(text.into_bytes())
+}
+
+#[test]
+fn only_the_final_complete_frame_supplies_a_startup_reason() -> ProcResult<()> {
+    let mut stderr = RuntimeStartupStderr {
+        bytes: public_line("previous", "earlier diagnostic")?,
+        complete: true,
+        truncated: false,
+        failure: None,
+    };
+    let reason = "invalid length\n[previous] still part of this reason";
+    stderr.bytes.extend(public_line("credential", reason)?);
+    assert!(!stderr.reports_stage("previous"));
+    assert_eq!(stderr.stage_payload("credential").as_deref(), Some(reason));
+    stderr.bytes.pop();
+    assert!(!stderr.reports_stage("credential"));
+    Ok(())
 }
