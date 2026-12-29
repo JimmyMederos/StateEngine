@@ -9,6 +9,7 @@ struct GuestAutostartBackend {
     principal: McpPrincipal,
     next_started_host: bool,
     request_started_host: bool,
+    principal_calls: usize,
     calls: usize,
 }
 
@@ -23,6 +24,7 @@ impl McpBackend for GuestAutostartBackend {
     }
 
     async fn bound_principal(&mut self, _capability: Arc<Secret>) -> Result<McpPrincipal> {
+        self.principal_calls += 1;
         Ok(self.principal.clone())
     }
 
@@ -75,6 +77,7 @@ async fn guest_autostart_guards_local_validation_without_leaking_to_next_request
         },
         next_started_host: true,
         request_started_host: false,
+        principal_calls: 0,
         calls: 0,
     };
 
@@ -83,7 +86,7 @@ async fn guest_autostart_guards_local_validation_without_leaking_to_next_request
         "id": 1,
         "method": "tools/call",
         "params": {
-            "name": "project_status",
+            "name": "stateengine_status",
             "arguments": { "project_id": wrong_project }
         }
     }))?;
@@ -101,7 +104,14 @@ async fn guest_autostart_guards_local_validation_without_leaking_to_next_request
     // Request #2: host already running (started_host = false); same local refusal stays "no".
     backend.next_started_host = false;
     let second = tool_error_payload(dispatch(&mismatched_req, None, &mut backend).await)?;
+    assert_eq!(backend.principal_calls, 2);
     assert_eq!(second["code"], "usage-invalid-value", "{second}");
+    assert!(
+        second["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("project_id") && m.contains("bound value")),
+        "{second}"
+    );
     assert_eq!(second["committed"], "no", "{second}");
     assert_eq!(backend.calls, 0);
 
