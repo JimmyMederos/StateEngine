@@ -576,10 +576,11 @@ mod tests {
         coordinator: &LaunchCoordinator,
         admission: se_store::Admission,
         agent_id: AgentId,
+        deadline: &Deadline,
     ) -> Result<ProjectionRecord> {
         coordinator
             .store
-            .read(admission, &bound()?, move |cx| {
+            .read(admission, deadline, move |cx| {
                 se_core::scope::require_present(
                     cx.read
                         .control_target(agent_id)
@@ -605,7 +606,7 @@ mod tests {
                 LaunchCoordinator::open(&host, coordinator_options()?, &bound()?).await?;
             let admission = coordinator.owner_project_admission(&f.project);
             let mut work = sample_commit_work(&f, admission.clone())?;
-            let previous = read_agent_head(&coordinator, admission.clone(), f.a.clone()).await?;
+            let previous = read_agent_head(&coordinator, admission.clone(), f.a.clone(), &bound()?).await?;
             let identity = sample_identity(&work);
             let key = IdempotencyKey::new("cancel-after-plan")?;
             let batch_key = key.clone();
@@ -669,7 +670,7 @@ mod tests {
                 LaunchCoordinator::open(&host, coordinator_options()?, &bound()?).await?;
             let admission = coordinator.owner_project_admission(&f.project);
             let mut work = sample_commit_work(&f, admission.clone())?;
-            let previous = read_agent_head(&coordinator, admission.clone(), f.a.clone()).await?;
+            let previous = read_agent_head(&coordinator, admission.clone(), f.a.clone(), &bound()?).await?;
             let identity = sample_identity(&work);
             let key = IdempotencyKey::new("cancel-in-admit-owned")?;
             let batch_key = key.clone();
@@ -704,21 +705,23 @@ mod tests {
             let cancelled = Arc::new(AtomicBool::new(false));
             let deadline = Deadline::new(Duration::from_secs(5), Arc::clone(&cancelled))?;
             let (latch, mut guard) = armed_test_latch();
-            let fut = coordinator
-                .store
-                .submit_lifecycle_fenced_phased(batch, &deadline, None, None);
-            tokio::pin!(fut);
-            tokio::select! {
-                biased;
-                outcome = &mut fut => {
-                    return Err(format!("expected Poll::Pending inside admit_owned, got {}", outcome.is_ok()).into());
+            let res = {
+                let fut = coordinator
+                    .store
+                    .submit_lifecycle_fenced_phased(batch, &deadline, None, None);
+                tokio::pin!(fut);
+                tokio::select! {
+                    biased;
+                    outcome = &mut fut => {
+                        return Err(format!("expected Poll::Pending inside admit_owned, got {}", outcome.is_ok()).into());
+                    }
+                    () = tokio::task::yield_now() => {}
                 }
-                () = tokio::task::yield_now() => {}
-            }
-            // Now cancel while parked in admit_owned and release held slots to wake immediately.
-            cancelled.store(true, Ordering::Release);
-            drop(held);
-            let res = fut.await;
+                // Now cancel while parked in admit_owned and release held slots to wake immediately.
+                cancelled.store(true, Ordering::Release);
+                drop(held);
+                fut.await
+            };
             assert!(
                 matches!(&res, Err(FencedCommitError::BeforeSubmit(err)) if err.code() == Code::Cancelled),
                 "expected BeforeSubmit(Cancelled) from WriterEnv::lifecycle_phased admit_owned"
