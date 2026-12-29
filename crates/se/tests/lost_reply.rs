@@ -594,7 +594,7 @@ async fn verify_session_forwarder_autostart_policy(
             )
             .err()
             .ok_or_else(|| se_types::SeError::invalid("host refusal", "state conflict"))?;
-        assert_eq!(host_refusal.code(), se_types::Code::StateConflict);
+        assert_eq!(host_refusal.code(), se_types::Code::RevisionConflict);
         assert_eq!(host_refusal.committed(), se_types::ErrorCommitted::No);
         Ok(())
     });
