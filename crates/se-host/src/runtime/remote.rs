@@ -170,7 +170,6 @@ impl KeptRequest {
             | AnyOp::CaptainShow(_)
             | AnyOp::ProjectMove(_)
             | AnyOp::WorktreeRemove(_)
-            | AnyOp::DiagnosticBundle(_)
             | AnyOp::DoctorInspect(_)
             | AnyOp::DoctorRepair(_)
             | AnyOp::ProjectStatus(_)
@@ -206,15 +205,12 @@ impl KeptRequest {
             | AnyOp::AgentWake(_)
             | AnyOp::DelegateStart(_)
             | AnyOp::DelegateCancel(_)
-            | AnyOp::StoreRestore(_)
             | AnyOp::StoreForget(_)
             | AnyOp::ProjectRemove(_)
             | AnyOp::AgentShow(_)
             | AnyOp::ConfigGet(_)
             | AnyOp::ConfigSet(_)
-            | AnyOp::HarnessAdd(_)
-            | AnyOp::DelegationSet(_)
-            | AnyOp::HarnessList(_)
+            | se_core::home_owner_work!()
             | AnyOp::ConfigList(_) => return None,
             #[cfg(feature = "import")]
             AnyOp::ImportNode(_) => return None,

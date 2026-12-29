@@ -178,7 +178,7 @@ impl Supervisor {
                         diagnostic!("State home was removed or replaced. Shutting down.")
                     }
                     Some(HomeLoss::KeyMissing) => diagnostic!(
-                        "State home machine credential is missing. Shutting down. Restore the original credential or initialize a new state home."
+                        "State home machine credential is missing. Shutting down. Run `se credential recover` to create a new one, restore the original credential, or initialize a new state home."
                     ),
                     None => (),
                 }

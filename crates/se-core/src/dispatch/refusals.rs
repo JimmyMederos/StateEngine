@@ -10,7 +10,23 @@ pub(super) fn remote_refused() -> SeError {
     )
 }
 
-// Home-wide owner work: a diagnostic bundle, a store restore or a harness descriptor.
+/// Home-wide owner work: a diagnostic bundle, a store restore, a credential
+/// recovery, a harness descriptor or the delegation policy. The kernel refuses
+/// all of it, so it never reaches an agent, a seat's mail or the Chief of Staff.
+/// Exhaustive matches use this pattern for the group; an operation in neither
+/// the group nor the match still fails to compile there.
+#[macro_export]
+macro_rules! home_owner_work {
+    () => {
+        $crate::ops::AnyOp::DiagnosticBundle(_)
+            | $crate::ops::AnyOp::StoreRestore(_)
+            | $crate::ops::AnyOp::CredentialRecover(_)
+            | $crate::ops::AnyOp::HarnessAdd(_)
+            | $crate::ops::AnyOp::HarnessList(_)
+            | $crate::ops::AnyOp::DelegationSet(_)
+    };
+}
+
 pub(super) fn home_owner_refused() -> SeError {
     SeError::invalid(
         "home-wide owner adapter",

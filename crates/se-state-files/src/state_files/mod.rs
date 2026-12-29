@@ -315,6 +315,12 @@ impl NativeStateFiles {
             use sha2::Digest;
             let owned = effects::OwnedFile::open_staging(&staged.path)?
                 .ok_or_else(|| unsafe_path("empty staging disappeared", &staged.path))?;
+            // Removal keeps to the object pinned here, so prove it is the original.
+            if self.directory.identity(owned.file(), &staged.path)?
+                != self.directory.identity(&staged.file, &staged.path)?
+            {
+                return Err(unsafe_path("empty staging name changed", &staged.path));
+            }
             owned.remove(sha2::Sha256::digest([]).into())?;
         }
         #[cfg(windows)]

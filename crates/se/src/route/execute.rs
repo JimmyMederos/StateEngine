@@ -455,6 +455,9 @@ fn route_without_store(
     if let AnyOp::StoreRestore(input) = op {
         return super::restore::execute(cx, input, diagnostic).map(ControlFlow::Break);
     }
+    if let AnyOp::CredentialRecover(input) = &op {
+        return super::credential_recover::execute(cx, input).map(ControlFlow::Break);
+    }
     if let AnyOp::Uninstall(input) = op {
         return Ok(ControlFlow::Break(
             super::uninstall::execute(cx, input, diagnostic)?.into(),

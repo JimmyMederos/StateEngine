@@ -111,6 +111,21 @@ mode = "ask"
     Ok(())
 }
 
+/// Protects: machine credential recovery is offline work. A running host
+/// refuses it over IPC, even from the verified Owner, and changes nothing.
+#[test]
+fn a_host_never_recovers_a_machine_credential() -> Check {
+    let owner = Owner::new("credential-recover")?;
+    owner.json(&["up"])?;
+    let credential = owner.home.join("credential");
+    let before = fs::read(&credential)?;
+    let refused = owner.ask("credential.recover", json!({}));
+    assert_eq!(code_of(refused)?, Code::UsageInvalidValue);
+    // Compared without printing: a failure must not show the credential.
+    assert!(fs::read(&credential)? == before, "the credential changed");
+    Ok(())
+}
+
 /// Protects: neither query answers a managed agent, whether it presents its
 /// session or hides it, nor an external seat.
 #[test]

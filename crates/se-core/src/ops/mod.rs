@@ -34,9 +34,11 @@ pub use remote::{
     RemoteWatchOutput,
 };
 pub mod continuity;
+pub mod credential_recover;
 pub use continuity::{
     HandoffExport, HandoffOutput, Resume, ResumeOutput, SessionContextOutput, SessionContextRequest,
 };
+pub use credential_recover::{CredentialRecover, CredentialRecoverOutput};
 pub mod adoption;
 pub mod agent;
 pub mod agent_launch;
@@ -350,6 +352,7 @@ ops! {
     DelegateStart => DelegateStart, DelegateStartOutput, key[idempotency_key], ("delegate.start",leaf(&["delegate"]),tool("stateengine_delegate","Delegate temporary agent","Create and launch a one-shot temporary child agent with optional context handoff. Requires owner authority or an active create grant and an allowlisted (provider, profile); temporary agents may nest helpers up to [delegation].max_depth. Set worktree for file changes that must not touch the project folder."),Either,false,Never,Custody,Project,HostAutoStart,"se.delegate-start",DelegateStart,&["J2","J3","J4"]);
     DelegateCancel => DelegateCancel, DelegateCancelOutput, key[idempotency_key], ("delegate.cancel",leaf(&["delegate","cancel"]),tool("stateengine_delegate_cancel","Cancel temporary agent","Stop a running temporary agent and terminally retire it."),Either,false,Never,Custody,Project,HostAutoStart,"se.delegate-cancel",DelegateCancel,&["J3","J4"]);
     StoreRestore => StoreRestore, RestoreResult, key[idempotency_key], ("store.restore",leaf(&["restore"]),no_mcp("Restoring history replaces the store; it needs the verified owner at a human terminal."),Owner,false,Always,Custody,Home,None,"se.restore-result",Restore,&["J3","J5"]);
+    CredentialRecover => CredentialRecover, CredentialRecoverOutput, key[], ("credential.recover",leaf(&["credential","recover"]),no_mcp("Machine credential recovery requires an offline local owner CLI; no agent or MCP session may recover credentials."),Owner,false,Never,Custody,Home,None,"se.credential-recover",CredentialRecovery,&["J3","J5"]);
     StoreForget => StoreForget, ErasureReceipt, key[idempotency_key], ("store.forget",leaf(&["forget"]),no_mcp("Forgetting is irreversible; it needs the verified owner at a human terminal."),Owner,false,Always,Custody,Home,HostAutoStart,"se.erasure-receipt",Erasure,&["J3","J5"]);
     ProjectRemove => ProjectRemove, RemoveResult, key[idempotency_key], ("project.remove",leaf(&["remove"]),no_mcp("Project removal requires the verified owner at a human terminal."),Owner,false,Always,Custody,ProjectOrAll,HostAutoStart,"se.remove",Remove,&["J5"]);
     AgentShow => AgentShow, AgentStatusOutput, key[], ("agent.show",leaf(&["agent","show"]),no_mcp("This owner CLI read inspects saved agent metadata."),Owner,false,Never,Read,Project,None,"se.agent-status",AgentStatus,&["E3","J2"]);

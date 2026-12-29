@@ -10,7 +10,7 @@ mod credential;
 #[path = "../src/route/files.rs"]
 mod files;
 use se_proc::NativeStateFiles;
-use se_types::{Read, Secret};
+use se_types::{ErrorCommitted, Read, Secret};
 use std::{
     fs,
     io::{Read as _, Write as _},
@@ -129,7 +129,9 @@ fn absence_is_not_initialization() -> Check {
         Some(credential::Refusal::Missing)
     ));
     let remedy = error.body.remedy(&se_types::RenderCx::default())?;
-    assert!(remedy.text.contains("se remove --all") && remedy.text.contains("se init"));
+    for step in ["se credential recover", "se remove --all", "se init"] {
+        assert!(remedy.text.contains(step), "{}", remedy.text);
+    }
     assert_eq!(error.committed(), se_types::ErrorCommitted::No);
     home.inventory(&[])
 }
@@ -164,6 +166,90 @@ fn malformed_is_not_replaced() -> Check {
         home.inventory(&["credential"])?;
     }
     Ok(())
+}
+fn recovery_creates_only_where_absence_is_witnessed() -> Check {
+    let home = Home::new()?;
+    let files = home.files()?;
+    assert_eq!(credential::recover(&files)?, credential::Recovery::Created);
+    let created = home.outside()?;
+    assert_eq!(
+        credential::recover(&files)?,
+        credential::Recovery::AlreadyPresent
+    );
+    assert!(home.outside()?.expose() == created.expose());
+    home.inventory(&["credential"])?;
+
+    // Bytes that appear between the absence read and publication are not ours.
+    let ours = Secret::new(vec![9; 32])?;
+    let staged = credential::stage(&files, &ours)?;
+    let published = credential::publish(&files, &staged);
+    let error = credential::recovered(&files, &staged, &ours, published)
+        .err()
+        .ok_or("recovery claimed another writer's credential")?;
+    assert_eq!(error.code(), se_types::Code::StateConflict);
+    assert_eq!(error.committed(), ErrorCommitted::No);
+    assert!(home.outside()?.expose() == created.expose());
+    home.inventory(&["credential"])
+}
+/// A publication that reports a failure leaves no staged secret, and says "no"
+/// only when the credential is witnessed absent.
+fn failed_publication_retires_its_staging() -> Check {
+    let home = Home::new()?;
+    let files = home.files()?;
+    let ours = Secret::new(vec![9; 32])?;
+    let failure = || {
+        credential::publish(&files, &home.state().join(".se-stage-never-created"))
+            .err()
+            .ok_or("an absent staging file was published")
+    };
+
+    let staged = credential::stage(&files, &ours)?;
+    let error = credential::recovered(&files, &staged, &ours, Err(failure()?))
+        .err()
+        .ok_or("a failed publication was reported as a recovery")?;
+    assert_eq!(error.committed(), ErrorCommitted::No, "{error}");
+    home.inventory(&[])?;
+
+    let staged = credential::stage(&files, &ours)?;
+    credential::publish(&files, &staged)?;
+    let error = credential::recovered(&files, &staged, &ours, Err(failure()?))
+        .err()
+        .ok_or("an unconfirmed publication was reported as a recovery")?;
+    assert_eq!(error.committed(), ErrorCommitted::Unknown, "{error}");
+    assert!(home.outside()?.expose() == ours.expose());
+    home.inventory(&["credential"])
+}
+/// Staged bytes that are no longer ours are not deleted, and the refusal names
+/// them instead of claiming that nothing was left.
+fn unresolved_staging_is_named() -> Check {
+    let home = Home::new()?;
+    let files = home.files()?;
+    credential::initialize(&files)?;
+    let ours = Secret::new(vec![9; 32])?;
+    let staged = credential::stage(&files, &ours)?;
+    fs::write(&staged, [8; 32])?;
+    let published = credential::publish(&files, &staged);
+    let error = credential::recovered(&files, &staged, &ours, published)
+        .err()
+        .ok_or("unresolved staging was reported as a recovery")?;
+    assert_eq!(error.committed(), ErrorCommitted::Unknown, "{error}");
+    let name = staged.file_name().ok_or("staging has no name")?;
+    let name = name.to_str().ok_or("staging name is not UTF-8")?;
+    assert!(error.body.message().contains(name), "{error}");
+    home.inventory(&["credential", name])
+}
+fn a_differing_readback_is_not_a_recovery() -> Check {
+    let home = Home::new()?;
+    let files = home.files()?;
+    let ours = Secret::new(vec![9; 32])?;
+    let staged = credential::stage(&files, &ours)?;
+    fs::write(&staged, [8; 32])?;
+    let published = credential::publish(&files, &staged);
+    let error = credential::recovered(&files, &staged, &ours, published)
+        .err()
+        .ok_or("different published bytes were reported as a recovery")?;
+    assert_eq!(error.committed(), ErrorCommitted::Unknown, "{error}");
+    home.inventory(&["credential"])
 }
 fn native_failure_has_no_publication() -> Check {
     let home = Home::new()?;
@@ -200,8 +286,12 @@ fn main() -> Check {
     publication_and_reuse()?;
     absence_is_not_initialization()?;
     malformed_is_not_replaced()?;
+    recovery_creates_only_where_absence_is_witnessed()?;
+    failed_publication_retires_its_staging()?;
+    unresolved_staging_is_named()?;
+    a_differing_readback_is_not_a_recovery()?;
     println!(
-        "3 passed, 0 failed; actual credential adapter with outside protected readback; public init NOT GRADED"
+        "7 passed, 0 failed; actual credential adapter with outside protected readback; public init NOT GRADED"
     );
     Ok(())
 }

@@ -276,6 +276,7 @@ fn decode_store(
             yes: flag(m, "yes"),
             idempotency_key: key()?,
         }),
+        "credential.recover" => AnyOp::CredentialRecover(CredentialRecover {}),
         "store.forget" => AnyOp::StoreForget(StoreForget {
             events: m
                 .get_many::<String>("event")

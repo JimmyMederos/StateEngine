@@ -190,6 +190,7 @@ fn allows_live_pending_custody_only_for_ops_that_never_need_presence() -> Check 
                 | "agent.stop"
                 | "runtime.up"
                 | "runtime.down"
+                | "credential.recover"
         ) {
             assert!(allowed, "{} must tolerate live pending custody", row.name);
             seen_tolerant += 1;
@@ -207,7 +208,7 @@ fn allows_live_pending_custody_only_for_ops_that_never_need_presence() -> Check 
             seen_strict += 1;
         }
     }
-    assert_eq!(seen_tolerant, 10);
+    assert_eq!(seen_tolerant, 11);
     assert_eq!(seen_strict, 6);
     Ok(())
 }

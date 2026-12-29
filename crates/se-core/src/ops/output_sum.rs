@@ -148,6 +148,7 @@ DelegateCancel => DelegateCancel, DelegateCancelOutput;
 ProjectRemove => ProjectRemove, RemoveResult;
 StoreForget => StoreForget, ErasureReceipt;
 StoreRestore => StoreRestore, RestoreResult;
+CredentialRecover => CredentialRecover, CredentialRecoverOutput;
 AgentShow => AgentShow, AgentStatusOutput;
 AgentList => AgentList, AgentPage;
 CaptainSet => CaptainSet, CaptainSetOutput;

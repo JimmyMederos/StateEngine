@@ -96,6 +96,6 @@ call_budgets! {
         AgentWake, DelegateCancel, StoreRestore, ProjectRemove,
         AgentShow, ConfigGet, ConfigSet, HarnessAdd,
         DelegationSet, HarnessList, ConfigList, AgentExport,
-        AgentMove, AgentImport,
+        AgentMove, AgentImport, CredentialRecover,
     ]
 }

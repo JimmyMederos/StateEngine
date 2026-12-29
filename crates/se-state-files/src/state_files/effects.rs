@@ -98,6 +98,10 @@ impl OwnedFile {
         }
         os::Pin::open_staging(path).map(|pin| pin.map(Self))
     }
+    #[cfg(unix)]
+    pub(super) fn file(&self) -> &File {
+        self.0.file()
+    }
     /// Ensure a user-owned external directory (such as a provider config home)
     /// exists without requiring StateEngine's private `0700`/owner-only DACL
     /// policy on existing directories. Still refuses symlinks/reparse points
@@ -249,10 +253,11 @@ pub(super) fn digest(mut file: &File, path: &Path) -> Result<[u8; 32]> {
     file.seek(SeekFrom::Start(0))
         .map_err(|e| io_error("seek owned file for hash", path, e))?;
     let mut hash = Sha256::new();
-    let mut block = [0; 65536];
+    // The file may be a staged credential, so no copy of its bytes stays behind.
+    let mut block = zeroize::Zeroizing::new([0_u8; 8192]);
     loop {
         let count = file
-            .read(&mut block)
+            .read(&mut *block)
             .map_err(|e| io_error("hash owned file", path, e))?;
         if count == 0 {
             break;

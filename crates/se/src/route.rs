@@ -14,6 +14,7 @@ pub(crate) mod chief;
 mod clock;
 #[path = "route/credential.rs"]
 pub mod credential;
+mod credential_recover;
 mod diagnostic_bundle;
 #[path = "route/direct.rs"]
 pub mod direct;
