@@ -2,13 +2,16 @@
 //! environment, and all read buffers become zeroizing Secret values immediately.
 use super::files::Files;
 use se_core::{scope, store_error::store_error};
+use se_store::{StoreErrorCode, StoreResult};
 use se_types::{Detail, ErrorCommitted, Read, Result, SeError, Secret, details};
 use sha2::{Digest, Sha256};
 use std::{
-    io::{Read as _, Write as _},
+    io::{ErrorKind, Read as _, Write as _},
     path::{Path, PathBuf},
 };
+use zeroize::Zeroizing;
 const FILE: &str = "credential";
+const LENGTH: usize = 32;
 
 pub fn read(files: &Files) -> Result<Read<Secret>> {
     let path = files.0.root().join(FILE);
@@ -40,26 +43,31 @@ pub fn read(files: &Files) -> Result<Read<Secret>> {
     }
     Ok(Read::Present { value: secret })
 }
-fn read_bytes(file: std::fs::File) -> Result<Secret> {
-    let mut bytes = Vec::new();
-    let result = file.take(33).read_to_end(&mut bytes);
-    // Wrap even partial failed reads before branching so every retained secret
-    // byte is zeroized on both success and error paths.
-    let secret = Secret::new(bytes);
-    if let Err(error) = result {
-        drop(secret);
-        return Err(scope::unreadable(
-            "protected machine credential",
-            &error.to_string(),
-        ));
+fn read_bytes(mut file: std::fs::File) -> Result<Secret> {
+    // Room for one byte too many, so that an oversized file is noticed. The
+    // buffer never grows, so no freed memory keeps a part of the secret.
+    let mut bytes = Zeroizing::new([0_u8; LENGTH + 1]);
+    let mut length = 0;
+    while length < bytes.len() {
+        match file.read(&mut bytes[length..]) {
+            Ok(0) => break,
+            Ok(count) => length += count,
+            Err(error) if error.kind() == ErrorKind::Interrupted => (),
+            Err(error) => {
+                return Err(scope::unreadable(
+                    "protected machine credential",
+                    &error.to_string(),
+                ));
+            }
+        }
     }
-    let secret = secret.map_err(|_| {
+    let secret = Secret::new(bytes[..length].to_vec()).map_err(|_| {
         scope::unreadable(
             "protected machine credential",
             "credential is empty or malformed; explicit rotation is required",
         )
     })?;
-    if secret.expose().len() != 32 {
+    if secret.expose().len() != LENGTH {
         return Err(scope::unreadable(
             "protected machine credential",
             "credential must contain exactly 32 protected bytes; explicit rotation is required to replace a corrupt credential",
@@ -105,14 +113,12 @@ pub(super) fn initialize_before_publish(
     }
     let secret = generate()?;
     before_publish(&secret)?;
-    let staged = stage(files, &secret)?;
-    match se_store::StateFiles::publish_no_replace(files, &staged, &files.0.root().join(FILE)) {
-        Ok(()) => verify_published(files, &secret),
-        Err(error) if error.code == se_store::StoreErrorCode::AlreadyExists => {
-            retire(files, &staged, &secret)?;
-            require(files)
-        }
-        Err(error) => Err(store_error(&error)),
+    // Setup has already written other files, so it cannot promise "no".
+    let staged = stage(files, &secret).map_err(|e| e.with_committed(ErrorCommitted::Unknown))?;
+    match settle(files, &staged, &secret, publish(files, &staged))? {
+        Publication::Ours => verify_published(files, &secret),
+        Publication::Theirs => require(files),
+        Publication::Failed(error) => Err(error),
     }
 }
 
@@ -132,8 +138,8 @@ pub fn recover(files: &Files) -> Result<Recovery> {
         Ok(None) => return Ok(Recovery::AlreadyPresent),
         Err(error) => return Err(error.with_committed(ErrorCommitted::No)),
     };
-    let staged = stage(files, &secret).map_err(|e| e.with_committed(ErrorCommitted::No))?;
-    publish_recovered(files, &staged, &secret)
+    let staged = stage(files, &secret)?;
+    recovered(files, &staged, &secret, publish(files, &staged))
 }
 
 fn prepare_recovery(files: &Files) -> Result<Option<Secret>> {
@@ -145,23 +151,34 @@ fn prepare_recovery(files: &Files) -> Result<Option<Secret>> {
     }
 }
 
-pub(super) fn publish_recovered(files: &Files, staged: &Path, secret: &Secret) -> Result<Recovery> {
-    match se_store::StateFiles::publish_no_replace(files, staged, &files.0.root().join(FILE)) {
-        Ok(()) => verify_published(files, secret)
+/// Report a recovery from what `published` left in the home.
+pub(super) fn recovered(
+    files: &Files,
+    staged: &Path,
+    secret: &Secret,
+    published: StoreResult<()>,
+) -> Result<Recovery> {
+    match settle(files, staged, secret, published)? {
+        Publication::Ours => verify_published(files, secret)
             .map(|_| Recovery::Created)
             .map_err(|error| error.with_committed(ErrorCommitted::Unknown)),
         // These are not our bytes, so they are never reported as recovered.
-        Err(error) if error.code == se_store::StoreErrorCode::AlreadyExists => {
-            retire(files, staged, secret).map_err(|e| e.with_committed(ErrorCommitted::No))?;
-            Err(SeError::new(Detail::StateConflict(details::StateConflict {
-                subject: "machine credential recovery".into(),
-                reason: "another credential appeared during recovery; it was kept and no credential was created".into(),
-                next_step: "Run `se credential recover` again with the same `--home` to check the credential that is now present.".into(),
-                stop_conflict: None,
-            }))
-            .with_committed(ErrorCommitted::No))
+        Publication::Theirs => Err(SeError::new(Detail::StateConflict(details::StateConflict {
+            subject: "machine credential recovery".into(),
+            reason: "another credential appeared during recovery; it was kept and no credential was created".into(),
+            next_step: "Run `se credential recover` again with the same `--home` to check the credential that is now present.".into(),
+            stop_conflict: None,
+        }))
+        .with_committed(ErrorCommitted::No)),
+        // The new name may exist although its publication reported a failure.
+        Publication::Failed(error) => {
+            let committed = match read(files) {
+                Ok(Read::Absent { .. }) => ErrorCommitted::No,
+                Ok(Read::Present { .. } | Read::Unreadable { .. } | Read::Unknown { .. })
+                | Err(_) => ErrorCommitted::Unknown,
+            };
+            Err(error.with_committed(committed))
         }
-        Err(error) => Err(store_error(&error).with_committed(ErrorCommitted::Unknown)),
     }
 }
 
@@ -177,15 +194,81 @@ fn generate() -> Result<Secret> {
     })
 }
 
+/// Write `secret` to a new staging file. A failed write removes that file.
 pub(super) fn stage(files: &Files, secret: &Secret) -> Result<PathBuf> {
-    let staged = files
+    let failed = |error: &dyn std::error::Error| {
+        scope::unreadable("credential staging", &error.to_string())
+            .with_committed(ErrorCommitted::No)
+    };
+    let mut staged = files
         .0
         .create_staging(files.0.root())
-        .map_err(|error| scope::unreadable("credential staging", &error.to_string()))?;
-    let mut file = staged.file;
-    file.write_all(secret.expose())
-        .map_err(|error| scope::unreadable("credential staging", &error.to_string()))?;
-    Ok(staged.path)
+        .map_err(|error| failed(&error))?;
+    let path = staged.path.clone();
+    let Err(error) = staged.file.write_all(secret.expose()) else {
+        return Ok(path);
+    };
+    // Emptied through its own handle first: whatever part was written is gone
+    // even when the name then stays.
+    staged
+        .file
+        .set_len(0)
+        .map_err(|left| left.to_string())
+        .and_then(|()| {
+            files
+                .0
+                .retire_empty_staging(staged)
+                .map_err(|left| left.to_string())
+        })
+        .map_err(|left| left_behind(&path, &failed(&error), &left))?;
+    Err(failed(&error))
+}
+
+pub(super) fn publish(files: &Files, staged: &Path) -> StoreResult<()> {
+    se_store::StateFiles::publish_no_replace(files, staged, &files.0.root().join(FILE))
+}
+
+/// What one publication did, with its staging file proved gone.
+enum Publication {
+    Ours,
+    /// Another credential already had the name, and keeps it.
+    Theirs,
+    Failed(SeError),
+}
+
+/// Remove what an unsuccessful publication left staged. An error means a file
+/// holding the secret may remain, and names it.
+fn settle(
+    files: &Files,
+    staged: &Path,
+    secret: &Secret,
+    published: StoreResult<()>,
+) -> Result<Publication> {
+    let Err(refused) = published else {
+        return Ok(Publication::Ours);
+    };
+    let error = store_error(&refused);
+    files
+        .retire_staging(staged, Sha256::digest(secret.expose()).into())
+        .map_err(|left| left_behind(staged, &error, &store_error(&left).body.message()))?;
+    Ok(if refused.code == StoreErrorCode::AlreadyExists {
+        Publication::Theirs
+    } else {
+        Publication::Failed(error)
+    })
+}
+
+fn left_behind(staged: &Path, error: &SeError, left: &str) -> SeError {
+    scope::unreadable_with(
+        "credential staging",
+        &format!(
+            "{}. The staging file {} may still hold credential bytes, because it could not be removed: {left}",
+            error.body.message().trim_end_matches('.'),
+            staged.display()
+        ),
+        "Delete that staging file while no other `se` command uses this home, then retry.",
+    )
+    .with_committed(ErrorCommitted::Unknown)
 }
 
 fn verify_published(files: &Files, secret: &Secret) -> Result<Secret> {
@@ -197,10 +280,4 @@ fn verify_published(files: &Files, secret: &Secret) -> Result<Secret> {
         ));
     }
     Ok(actual)
-}
-
-fn retire(files: &Files, staged: &Path, secret: &Secret) -> Result<()> {
-    files
-        .retire_staging(staged, Sha256::digest(secret.expose()).into())
-        .map_err(|error| store_error(&error))
 }

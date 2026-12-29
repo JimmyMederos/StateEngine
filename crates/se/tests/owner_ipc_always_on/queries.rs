@@ -121,7 +121,8 @@ fn a_host_never_recovers_a_machine_credential() -> Check {
     let before = fs::read(&credential)?;
     let refused = owner.ask("credential.recover", json!({}));
     assert_eq!(code_of(refused)?, Code::UsageInvalidValue);
-    assert_eq!(fs::read(&credential)?, before);
+    // Compared without printing: a failure must not show the credential.
+    assert!(fs::read(&credential)? == before, "the credential changed");
     Ok(())
 }
 

@@ -249,10 +249,11 @@ pub(super) fn digest(mut file: &File, path: &Path) -> Result<[u8; 32]> {
     file.seek(SeekFrom::Start(0))
         .map_err(|e| io_error("seek owned file for hash", path, e))?;
     let mut hash = Sha256::new();
-    let mut block = [0; 65536];
+    // The file may be a staged credential, so no copy of its bytes stays behind.
+    let mut block = zeroize::Zeroizing::new([0_u8; 8192]);
     loop {
         let count = file
-            .read(&mut block)
+            .read(&mut *block)
             .map_err(|e| io_error("hash owned file", path, e))?;
         if count == 0 {
             break;

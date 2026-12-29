@@ -17,16 +17,64 @@ use foreground_host::ForegroundHost;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeSet,
-    ffi::OsString,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     process::{Command, Output},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 type Check<T = ()> = Result<T, Box<dyn std::error::Error>>;
 const RECOVER: [&str; 2] = ["credential", "recover"];
+const ROTATED: &str = "a present credential was replaced";
+
+/// Every entry of a home, by its path in that home. The home itself is "": on
+/// Unix its time also shows an entry that was created and removed again.
+type Inventory = BTreeMap<PathBuf, Entry>;
+
+#[derive(Eq, PartialEq)]
+struct Entry {
+    directory: bool,
+    length: u64,
+    modified: Option<SystemTime>,
+    /// Absent where the entry cannot be read, as a locked file on Windows.
+    digest: Option<[u8; 32]>,
+}
+
+fn entries(home: &Path, inside: &Path, found: &mut Inventory) -> Check {
+    let path = home.join(inside);
+    let metadata = fs::symlink_metadata(&path)?;
+    let directory = metadata.is_dir();
+    if directory {
+        for entry in fs::read_dir(&path)? {
+            entries(home, &inside.join(entry?.file_name()), found)?;
+        }
+    }
+    let entry = Entry {
+        directory,
+        length: if directory { 0 } else { metadata.len() },
+        modified: (cfg!(unix) || !directory)
+            .then(|| metadata.modified())
+            .transpose()?,
+        digest: metadata
+            .is_file()
+            .then(|| fs::read(&path).ok())
+            .flatten()
+            .map(|bytes| Sha256::digest(bytes).into()),
+    };
+    found.insert(inside.to_owned(), entry);
+    Ok(())
+}
+
+/// Names only: neither a credential nor its digest may reach a test log.
+fn changes(before: &Inventory, after: &Inventory) -> BTreeSet<PathBuf> {
+    before
+        .keys()
+        .chain(after.keys())
+        .filter(|path| before.get(*path) != after.get(*path))
+        .cloned()
+        .collect()
+}
 
 struct Fixture {
     root: directory::PrivateDirectory,
@@ -57,7 +105,11 @@ impl Fixture {
 
     /// An initialized, stopped home with one saved agent and its saved note.
     fn initialized() -> Check<Self> {
-        let f = Self::empty()?;
+        Self::empty()?.initialize()
+    }
+
+    fn initialize(self) -> Check<Self> {
+        let f = self;
         f.ok(&[
             "init",
             "--name",
@@ -89,11 +141,16 @@ impl Fixture {
     }
 
     fn command_at(&self, home: &Path, json: bool) -> Command {
-        let mut command = Command::new(&self.image);
-        command.arg("--home").arg(home).current_dir(&self.repo);
+        let mut command = self.isolated(Command::new(&self.image));
+        command.arg("--home").arg(home);
         if json {
             command.arg("--json");
         }
+        command
+    }
+
+    fn isolated(&self, mut command: Command) -> Command {
+        command.current_dir(&self.repo);
         for (name, _) in std::env::vars_os() {
             let upper = name.to_string_lossy().to_ascii_uppercase();
             if ["SE_", "CODEX_", "CLAUDE"]
@@ -146,17 +203,34 @@ impl Fixture {
         self.state.join("credential")
     }
 
-    fn names(&self) -> Check<BTreeSet<OsString>> {
-        Ok(fs::read_dir(&self.state)?
-            .map(|entry| entry.map(|entry| entry.file_name()))
-            .collect::<Result<_, _>>()?)
+    fn inventory(&self) -> Check<Inventory> {
+        let mut found = Inventory::new();
+        entries(&self.state, Path::new(""), &mut found)?;
+        Ok(found)
     }
 
-    fn has_staging(&self) -> Check<bool> {
-        Ok(self
-            .names()?
-            .iter()
-            .any(|name| name.to_string_lossy().starts_with(".se-stage-")))
+    /// `command` refuses, and leaves every entry of the home as it was: no log
+    /// file, staging file or credential is created, changed or removed.
+    fn refuses(&self, command: &mut Command, code: &str) -> Check<Value> {
+        let before = self.inventory()?;
+        let output = command.output_executable()?;
+        let value = refusal(&output, code)?;
+        let changed = changes(&before, &self.inventory()?);
+        assert!(changed.is_empty(), "{changed:?} changed: {value}");
+        Ok(value)
+    }
+
+    fn recovery_refuses(&self, code: &str) -> Check<Value> {
+        self.refuses(self.command().args(RECOVER), code)
+    }
+
+    /// Change the stopped store directly, leaving no log behind.
+    fn rewrite(&self, change: &str) -> Check {
+        let db = rusqlite::Connection::open(self.state.join("state.db"))?;
+        db.execute_batch(change)?;
+        db.close().map_err(|(_, error)| error)?;
+        assert!(!self.state.join("state.db-wal").try_exists()?);
+        Ok(())
     }
 
     /// The saved identity and note, without the clocks an answer carries.
@@ -211,6 +285,7 @@ fn assert_no_secret(output: &Output, secret: &[u8]) {
 }
 
 fn recovered(f: &Fixture, outcome: &str) -> Check<Vec<u8>> {
+    let before = f.inventory()?;
     let output = f.command().args(RECOVER).output_executable()?;
     assert!(output.status.success(), "{}", printed(&output));
     let value: Value = serde_json::from_slice(&output.stdout)?;
@@ -238,7 +313,10 @@ fn recovered(f: &Fixture, outcome: &str) -> Check<Vec<u8>> {
         let mode = fs::metadata(f.credential())?.permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
     }
-    assert!(!f.has_staging()?, "recovery left a staging file");
+    let mut changed = changes(&before, &f.inventory()?);
+    changed.remove(Path::new(""));
+    let expected = (outcome == "recovered").then(|| PathBuf::from("credential"));
+    assert_eq!(changed, expected.into_iter().collect());
     Ok(secret)
 }
 
@@ -271,7 +349,7 @@ fn a_recovered_home_starts_with_its_saved_work_and_keeps_its_new_credential() ->
     }
 
     let created = recovered(&f, "recovered")?;
-    assert_ne!(created, original);
+    assert!(created != original, "the deleted credential came back");
     let host = f.start()?;
     f.serves(&host)?;
     assert_eq!(f.saved_work()?, saved);
@@ -284,11 +362,11 @@ fn a_recovered_home_starts_with_its_saved_work_and_keeps_its_new_credential() ->
             .is_some_and(|v| v.contains(" down`")),
         "{live}"
     );
-    assert_eq!(fs::read(f.credential())?, created);
+    assert!(fs::read(f.credential())? == created, "{ROTATED}");
     f.serves(&host)?;
     f.stop(&host)?;
 
-    assert_eq!(recovered(&f, "already_present")?, created);
+    assert!(recovered(&f, "already_present")? == created, "{ROTATED}");
     let human = f
         .command_at(&f.state, false)
         .args(RECOVER)
@@ -296,17 +374,20 @@ fn a_recovered_home_starts_with_its_saved_work_and_keeps_its_new_credential() ->
     assert!(human.status.success(), "{}", printed(&human));
     assert!(String::from_utf8_lossy(&human.stdout).contains("nothing was changed"));
     assert_no_secret(&human, &created);
-    assert_eq!(fs::read(f.credential())?, created);
+    assert!(fs::read(f.credential())? == created, "{ROTATED}");
     f.finish()
 }
 
-/// Protects: a crashed host leaves its record and endpoint behind, and its
-/// proved exit is enough to recover.
+/// Protects: a crashed host leaves its record, endpoint and store log behind.
+/// Its proved exit is enough to recover, and a refusal keeps that log as it is.
 #[test]
 fn a_crashed_hosts_home_recovers() -> Check {
     let f = Fixture::initialized()?;
     let host = f.start()?;
     host.kill()?;
+    assert!(fs::metadata(f.state.join("state.db-wal"))?.len() > 0);
+    fs::write(f.credential(), [b'x'; 10])?;
+    f.recovery_refuses("source-unreadable")?;
     fs::remove_file(f.credential())?;
     recovered(&f, "recovered")?;
     let host = f.start()?;
@@ -332,10 +413,8 @@ fn a_held_runtime_lock_refuses_without_creating_a_credential() -> Check {
             lock.try_lock_shared()?;
         }
         let since = Instant::now();
-        let output = f.command().args(RECOVER).output_executable()?;
-        refusal(&output, "state-conflict")?;
+        f.recovery_refuses("state-conflict")?;
         assert!(since.elapsed() < Duration::from_secs(10));
-        assert!(!f.credential().try_exists()?);
         drop(lock);
     }
     recovered(&f, "recovered")?;
@@ -363,7 +442,7 @@ fn a_recorded_host_that_still_runs_refuses_even_when_the_lock_is_free() -> Check
         "{value}"
     );
     assert!(since.elapsed() < Duration::from_secs(10));
-    assert_eq!(fs::read(f.credential())?, before);
+    assert!(fs::read(f.credential())? == before, "{ROTATED}");
     fs::rename(&held, &lock)?;
     f.stop(&host)?;
     f.finish()
@@ -378,41 +457,37 @@ fn an_unusable_credential_entry_refuses_and_is_preserved() -> Check {
     for size in [0_usize, 10, 31, 33] {
         // Rewriting in place keeps the file's own protection.
         fs::write(&path, vec![b'x'; size])?;
-        let output = f.command().args(RECOVER).output_executable()?;
-        refusal(&output, "source-unreadable")?;
-        assert_eq!(fs::read(&path)?, vec![b'x'; size]);
-        assert!(!f.has_staging()?, "a refusal left a staging file");
+        f.recovery_refuses("source-unreadable")?;
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let secret = [7_u8; 32];
         fs::write(&path, secret)?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
-        let output = f.command().args(RECOVER).output_executable()?;
-        refusal(&output, "source-unreadable")?;
-        assert_no_secret(&output, &secret);
-        assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o644);
+        for mode in [0o644, 0o000] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
+            f.recovery_refuses("source-unreadable")?;
+            let output = f.command().args(RECOVER).output_executable()?;
+            assert_no_secret(&output, &secret);
+            assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, mode);
+        }
 
         let target = f.root.join("elsewhere");
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
         fs::rename(&path, &target)?;
         for destination in [target.as_path(), &f.root.join("missing")] {
             std::os::unix::fs::symlink(destination, &path)?;
-            let output = f.command().args(RECOVER).output_executable()?;
-            refusal(&output, "source-unreadable")?;
+            f.recovery_refuses("source-unreadable")?;
             assert_eq!(fs::read_link(&path)?, destination);
             fs::remove_file(&path)?;
         }
-        assert_eq!(fs::read(&target)?, secret);
+        assert!(fs::read(&target)? == secret, "a linked file changed");
         assert!(!f.root.join("missing").try_exists()?);
     }
     #[cfg(windows)]
     fs::remove_file(&path)?;
     fs::create_dir(&path)?;
-    let output = f.command().args(RECOVER).output_executable()?;
-    refusal(&output, "source-unreadable")?;
-    assert!(path.is_dir() && fs::read_dir(&path)?.next().is_none());
+    f.recovery_refuses("source-unreadable")?;
     f.finish()
 }
 
@@ -426,25 +501,98 @@ fn an_uninitialized_or_incomplete_home_refuses_and_gains_no_files() -> Check {
     assert!(!f.state.try_exists()?, "recovery created a home");
 
     drop(se_proc::NativeStateFiles::create(&f.state)?);
-    let output = f.command().args(RECOVER).output_executable()?;
-    refusal(&output, "setup-required")?;
-    assert!(f.names()?.is_empty(), "recovery wrote into an empty home");
+    f.recovery_refuses("setup-required")?;
     f.finish()?;
 
-    for missing in ["runtime.lock", "state.db"] {
+    for (missing, code) in [
+        ("runtime.lock", "target-unknown"),
+        ("state.db", "setup-required"),
+        ("machine.json", "source-unreadable"),
+    ] {
         let f = Fixture::initialized()?;
         fs::remove_file(f.credential())?;
         fs::remove_file(f.state.join(missing))?;
-        let output = f.command().args(RECOVER).output_executable()?;
-        assert!(!output.status.success(), "{}", printed(&output));
-        let value: Value = serde_json::from_slice(&output.stdout)?;
-        assert_eq!(value["committed"], "no", "{value}");
-        for name in [missing, "credential"] {
-            assert!(!f.state.join(name).try_exists()?, "recovery made {name}");
-        }
+        f.recovery_refuses(code)?;
         f.finish()?;
     }
     Ok(())
+}
+
+/// Protects: a home that already ran a host is no less incomplete without its
+/// machine identity, and one without its registered owner authorizes nobody.
+#[test]
+fn a_used_home_without_its_identity_or_owner_refuses() -> Check {
+    let f = Fixture::initialized()?;
+    let host = f.start()?;
+    f.stop(&host)?;
+    fs::remove_file(f.credential())?;
+    let (identity, kept) = (f.state.join("machine.json"), f.root.join("machine.json"));
+    fs::rename(&identity, &kept)?;
+    let refused = f.recovery_refuses("source-unreadable")?;
+    assert!(
+        refused.to_string().contains("machine identity"),
+        "{refused}"
+    );
+    fs::rename(&kept, &identity)?;
+
+    f.rewrite("PRAGMA foreign_keys=OFF; DELETE FROM owners;")?;
+    let refused = f.recovery_refuses("source-unreadable")?;
+    assert!(
+        refused.to_string().contains("owner registration"),
+        "{refused}"
+    );
+    f.finish()
+}
+
+/// Protects: a home made directly in a shared, sticky folder such as `/tmp` is
+/// as recoverable as one under a private folder.
+#[cfg(unix)]
+#[test]
+fn a_home_directly_in_a_sticky_shared_folder_recovers() -> Check {
+    use std::os::unix::fs::PermissionsExt;
+    let mut f = Fixture::empty()?;
+    let shared = f.root.join("shared");
+    fs::create_dir(&shared)?;
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o1777))?;
+    f.state = shared.join("state");
+    let f = f.initialize()?;
+    fs::remove_file(f.credential())?;
+    recovered(&f, "recovered")?;
+    let host = f.start()?;
+    f.saved_work()?;
+    f.stop(&host)?;
+    f.finish()
+}
+
+/// Protects: a disk that takes only part of the secret leaves none of it. The
+/// file size limit cuts the staged write after ten of its bytes.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_partly_written_credential_is_removed() -> Check {
+    let f = Fixture::initialized()?;
+    fs::remove_file(f.credential())?;
+    let before = f.inventory()?;
+    let mut limited = f.isolated(Command::new("sh"));
+    limited
+        .args([
+            "-c",
+            "trap '' XFSZ; exec prlimit --fsize=10 \"$@\"",
+            "limited",
+        ])
+        .arg(&f.image)
+        .arg("--home")
+        .arg(&f.state)
+        .arg("--json")
+        .args(RECOVER);
+    let value = refusal(&limited.output()?, "source-unreadable")?;
+    assert!(value.to_string().contains("credential staging"), "{value}");
+    // The home's own time proves that a staging file came and went.
+    assert_eq!(
+        changes(&before, &f.inventory()?),
+        BTreeSet::from([PathBuf::new()])
+    );
+    recovered(&f, "recovered")?;
+    f.finish()
 }
 
 /// Protects: no read-only, seat or session caller recovers a credential.
@@ -453,21 +601,20 @@ fn read_only_seat_and_session_callers_refuse() -> Check {
     let f = Fixture::initialized()?;
     fs::remove_file(f.credential())?;
     for flags in [&["--read-only"][..], &["--as", "Keeper"]] {
+        let before = f.inventory()?;
         let output = f.command().args(RECOVER).args(flags).output_executable()?;
         assert!(!output.status.success(), "{}", printed(&output));
         let value: Value = serde_json::from_slice(&output.stdout)
             .map_err(|error| format!("{flags:?}: {error}: {}", printed(&output)))?;
         assert_eq!(value["committed"], "no", "{flags:?}: {value}");
-        assert!(!f.credential().try_exists()?, "{flags:?}");
+        let changed = changes(&before, &f.inventory()?);
+        assert!(changed.is_empty(), "{flags:?} changed {changed:?}");
     }
     for session in ["ses_not-a-handle", ""] {
-        let output = f
-            .command()
-            .env("SE_SESSION", session)
-            .args(RECOVER)
-            .output_executable()?;
-        refusal(&output, "owner-required")?;
-        assert!(!f.credential().try_exists()?);
+        f.refuses(
+            f.command().env("SE_SESSION", session).args(RECOVER),
+            "owner-required",
+        )?;
     }
     f.finish()
 }
@@ -532,7 +679,7 @@ for line in sys.stdin:
     assert_eq!(refused["committed"], "no", "{refused}");
     let owner = f.command().args(RECOVER).output_executable()?;
     refusal(&owner, "state-conflict")?;
-    assert_eq!(fs::read(f.credential())?, before);
+    assert!(fs::read(f.credential())? == before, "{ROTATED}");
     f.ok(&["stop", "Prober"])?;
     f.stop(&host)?;
     f.finish()

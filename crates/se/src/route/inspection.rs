@@ -1,5 +1,6 @@
 //! Looking at a home without creating or writing any file in it: `--read-only`
-//! status, and the schema check behind `se up --no-migrate`.
+//! status, the schema check behind `se up --no-migrate`, and the checks a
+//! credential recovery makes before it may write.
 use super::{
     execute::{self, OpenedStore},
     setup::{self, Setup, UntouchedHome},
@@ -23,7 +24,7 @@ use std::{
 /// How long to keep copying a store that another process keeps changing.
 const SETTLE_WAIT: Duration = Duration::from_secs(5);
 
-fn observe(home: &Path) -> Result<UntouchedHome> {
+pub(super) fn observe(home: &Path) -> Result<UntouchedHome> {
     let deadline = Instant::now() + SETTLE_WAIT;
     let mut pause = Duration::from_millis(2);
     loop {
@@ -89,9 +90,7 @@ impl Inspection {
                 describe(cx, &mut output, schema, retired);
                 Ok(ControlFlow::Break(output))
             }
-            (Ok(ControlFlow::Continue(op)), retired) => retired.map(|()| ControlFlow::Continue(op)),
-            (Err(error), Ok(())) => Err(error),
-            (Err(error), Err(left)) => Err(leaving(error, left)),
+            (read, retired) => settled(read, retired),
         }
     }
 }
@@ -111,6 +110,15 @@ pub(super) fn leaving(mut error: SeError, left: SeError) -> SeError {
         return error.with_cause(left);
     }
     error
+}
+
+/// `outcome`, also reporting a private copy that would not go.
+pub(super) fn settled<T>(outcome: Result<T>, retired: Result<()>) -> Result<T> {
+    match (outcome, retired) {
+        (outcome, Ok(())) => outcome,
+        (Ok(_), Err(left)) => Err(left),
+        (Err(error), Err(left)) => Err(leaving(error, left)),
+    }
 }
 
 /// What went wrong and what to do about it.
@@ -234,16 +242,14 @@ pub(crate) fn check_start(input: &RuntimeUp, home: &Path) -> Result<()> {
         .map(|error| store_error(&error))
         .or_else(|| unsupported_schema(store.schema, home));
     let retired = store.retire().map_err(|error| store_error(&error));
-    match (refusal, retired) {
-        (None, retired) => retired,
-        (Some(refusal), Ok(())) => Err(refusal.with_committed(ErrorCommitted::No)),
-        (Some(refusal), Err(left)) => {
-            Err(leaving(refusal, left).with_committed(ErrorCommitted::No))
-        }
-    }
+    let allowed = refusal.map_or(Ok(()), |refusal| {
+        Err(refusal.with_committed(ErrorCommitted::No))
+    });
+    settled(allowed, retired)
 }
 
-fn unsupported_schema(schema: StoreSchema, home: &Path) -> Option<SeError> {
+/// The refusal owed to a store whose schema this build cannot read.
+pub(super) fn unsupported_schema(schema: StoreSchema, home: &Path) -> Option<SeError> {
     let database = home.join("state.db").display().to_string();
     match schema.fit() {
         SchemaFit::Current | SchemaFit::MigrationRequired => None,

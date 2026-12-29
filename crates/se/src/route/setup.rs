@@ -122,20 +122,6 @@ fn inspect_home(home: &Path, generated_at: String, pending_init: Option<bool>) -
         Setup::Present((_, reader)) => Setup::Present(reader),
     })
 }
-/// The initialized home and its reader on one retained, verified root.
-pub(super) fn inspect_existing(
-    home: &Path,
-    generated_at: String,
-) -> Result<Setup<(Files, SqliteReader)>> {
-    inspect_with(
-        home,
-        generated_at,
-        SqliteFactory::open_reader,
-        |files| recovery::missing_database(files, false, false),
-        Files::open_retained,
-        None,
-    )
-}
 type Phase = Setup<(Files, (SqliteReader, ReadPhase))>;
 pub fn inspect_phase(home: &Path, bound: Option<&Deadline>) -> Result<Phase> {
     let at = se_core::ops::receipt::timestamp(super::execute::now_us()?)?;

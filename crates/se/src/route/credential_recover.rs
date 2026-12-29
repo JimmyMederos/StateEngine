@@ -1,23 +1,16 @@
 //! Offline recovery of a deleted machine credential. It runs before ordinary
 //! dispatch, which needs that credential to reach a host, and never starts one.
-use super::{credential, execute, files::Files, owner, process, setup};
+use super::{credential, execute, files::Files, identity, inspection, owner, process, setup};
 use crate::bootstrap::Bootstrap;
 use se_core::{
-    ops::{
-        AgentCommand, AnyOutput, CredentialRecover, CredentialRecoverOutput, inputs::Validate,
-        receipt,
-    },
+    ops::{AgentCommand, AnyOutput, CredentialRecover, CredentialRecoverOutput, inputs::Validate},
     scope,
     store_error::store_error,
 };
 use se_host::client::lease::Deadline;
-use se_store::{ReadStore, SqliteReader, StateFiles};
+use se_store::{IdleHome, ReadStore, SqliteReader, StateFiles, UntouchedStore};
 use se_types::{Code, Detail, Read, Result, SeError, details};
-use std::{
-    fs::{File, TryLockError},
-    path::Path,
-    time::Duration,
-};
+use std::{fs::TryLockError, time::Duration};
 
 const OPERATION: &str = "credential.recover";
 /// A stopped host releases its lock just before its process ends.
@@ -43,22 +36,51 @@ pub fn execute(cx: &Bootstrap, input: &CredentialRecover) -> Result<AnyOutput> {
 /// The exclusive lock keeps hosts and direct writers out until this is dropped.
 struct StoppedHome {
     files: Files,
-    _lock: File,
+    _lock: IdleHome,
 }
 impl StoppedHome {
+    /// Every check here leaves the home as it was: even a read-only connection
+    /// to its store could create or change the log files beside it.
     fn hold(cx: &Bootstrap) -> Result<Self> {
         refuse_selected_access(cx)?;
-        let at = receipt::timestamp(execute::now_us()?)?;
-        let setup::Setup::Present((files, reader)) = setup::inspect_existing(&cx.home, at)? else {
+        let setup::Setup::Present((files, store)) = inspection::observe(&cx.home)? else {
             return Err(setup::required(cx));
         };
-        authorize(cx, &files, &reader)?;
-        let lock = exclude_writers(&files)?;
-        // Custody recorded before the lock was held may name the caller's tree.
-        authorize(cx, &files, &reader)?;
-        require_host_exited(&files, &reader)?;
+        let UntouchedStore {
+            schema,
+            idle,
+            reader,
+        } = store;
+        let Some((phase, reader)) = reader else {
+            return Err(
+                inspection::unsupported_schema(schema, &cx.home).unwrap_or_else(|| {
+                    scope::unreadable("state store", "its recorded schema could not be read")
+                }),
+            );
+        };
+        drop(phase);
+        let admitted = admit(cx, &files, &reader, idle);
+        let retired = reader.retire().map_err(|error| store_error(&error));
+        let lock = inspection::settled(admitted, retired)?;
         Ok(Self { files, _lock: lock })
     }
+}
+
+/// `idle` is the home's lock, held since before its store was read.
+fn admit(
+    cx: &Bootstrap,
+    files: &Files,
+    reader: &SqliteReader,
+    idle: Option<IdleHome>,
+) -> Result<IdleHome> {
+    // An agent is refused as an agent, whether or not the home is in use.
+    authorize(cx, files, reader)?;
+    let lock = idle.ok_or_else(|| not_held(files))?;
+    identity::require_machine(files)?;
+    require_host_exited(files, reader)?;
+    // Custody recorded until that host ended may name the caller's tree.
+    authorize(cx, files, reader)?;
+    Ok(lock)
 }
 
 /// The command line and environment refuse these first; this keeps the rule
@@ -80,8 +102,8 @@ fn refuse_selected_access(cx: &Bootstrap) -> Result<()> {
     Ok(())
 }
 
-/// The store names its owner by an opaque ID, so the OS owner to match is the
-/// native owner of the protected home itself.
+/// The retained root already proved that this OS user alone owns the home, so
+/// what remains to check is that the caller is no agent of it.
 fn authorize(cx: &Bootstrap, files: &Files, reader: &SqliteReader) -> Result<()> {
     let inventory = owner::inventory(reader, files)?;
     let [_registered] = inventory.owners.as_slice() else {
@@ -90,40 +112,32 @@ fn authorize(cx: &Bootstrap, files: &Files, reader: &SqliteReader) -> Result<()>
             "expected exactly one protected owner registration; an empty or ambiguous store cannot grant recovery",
         ));
     };
-    owner::from_inventory(&inventory)?.authorize(
-        OPERATION,
-        &home_owner(files.0.root())?,
-        cx.session.is_some(),
-        false,
-    )
+    let observed = owner::from_inventory(&inventory)?;
+    observed.authorize(OPERATION, observed.os_owner(), cx.session.is_some(), false)
 }
 
-fn home_owner(home: &Path) -> Result<String> {
-    let pin = se_proc::PermissionRepairPin::open(home)
-        .map_err(|error| scope::unreadable("state home owner", &error.to_string()))?
-        .ok_or_else(|| {
-            scope::unreadable("state home owner", "the state home directory disappeared")
-        })?;
-    Ok(pin.snapshot().owner.clone())
-}
-
-fn exclude_writers(files: &Files) -> Result<File> {
-    let lock = scope::require_present(
-        files
-            .readback(&files.0.root().join("runtime.lock"))
-            .map_err(|error| store_error(&error))?,
-        "runtime lock",
-        "Restore this home's original protected runtime.lock, then retry; recovery never creates one.",
-    )?;
-    match lock.try_lock() {
-        Ok(()) => Ok(lock),
-        Err(TryLockError::WouldBlock) => Err(in_use(
+/// Why the home's lock was not there to take.
+fn not_held(files: &Files) -> SeError {
+    let lock = files
+        .readback(&files.0.root().join("runtime.lock"))
+        .map_err(|error| store_error(&error))
+        .and_then(|lock| {
+            scope::require_present(
+                lock,
+                "runtime lock",
+                "Restore this home's original protected runtime.lock, then retry; recovery never creates one.",
+            )
+        });
+    match lock.map(|lock| lock.try_lock()) {
+        Err(error) => error,
+        Ok(Err(TryLockError::Error(error))) => {
+            scope::unreadable("runtime lock", &error.to_string())
+        }
+        // Free now means that its holder has just finished.
+        Ok(Ok(()) | Err(TryLockError::WouldBlock)) => in_use(
             files,
             "a running host or another StateEngine command holds this home",
-        )),
-        Err(TryLockError::Error(error)) => {
-            Err(scope::unreadable("runtime lock", &error.to_string()))
-        }
+        ),
     }
 }
 
