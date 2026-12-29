@@ -62,16 +62,16 @@ fn stderr(f: &Fixture) -> Check<fs::File> {
     Err("missing host diagnostic log".into())
 }
 
-fn exited(mut log: fs::File, host: &ForegroundHost, since: Instant) -> Check {
+const DISPLACED: &str = "State home was removed or replaced. Shutting down.";
+const KEY_MISSING: &str = "State home machine credential is missing. Shutting down. Restore the original credential or initialize a new state home.";
+
+fn exited(mut log: fs::File, host: &ForegroundHost, since: Instant, expected: &str) -> Check {
     let exit = host.wait();
     let mut text = String::new();
     log.read_to_string(&mut text)?;
     assert!(exit.is_ok(), "{exit:?}: {text}");
     assert!(since.elapsed() < Duration::from_secs(10));
-    assert_eq!(
-        text.lines().collect::<Vec<_>>(),
-        ["State home was removed or replaced. Shutting down."]
-    );
+    assert_eq!(text.lines().collect::<Vec<_>>(), [expected]);
     Ok(())
 }
 
@@ -129,7 +129,44 @@ fn idle_ancestor_rename() -> Check {
     std::thread::sleep(Duration::from_secs(2));
     let since = Instant::now();
     fs::rename(&ancestor, root.join("moved"))?;
-    exited(log, &host, since)
+    exited(log, &host, since, DISPLACED)
+}
+
+// Open database and lease handles can prevent a Windows tree removal from
+// reaching the directory itself. Keep that directory in place on every OS.
+fn remove_contents() -> Check {
+    let root = directory::private_directory()?;
+    let mut f = Fixture::new(&root)?;
+    let (host, project, id) = start(&mut f)?;
+    let agent = f.launch(&project, id)?;
+    let server = f.server()?;
+    f.turn(&agent.thread, 1)?;
+    let log = stderr(&f)?;
+    let since = Instant::now();
+    fs::remove_file(f.state.join("endpoint.json"))?;
+    fs::remove_file(f.state.join("credential"))?;
+    let mut pending = vec![f.state.clone()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                pending.push(entry.path());
+                continue;
+            }
+            match fs::remove_file(entry.path()) {
+                Ok(()) => (),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                #[cfg(windows)]
+                Err(error) if matches!(error.raw_os_error(), Some(5 | 32)) => (),
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    exited(log, &host, since, KEY_MISSING)?;
+    assert!(!f.live(&agent.process)?);
+    assert!(!f.live(&server)?);
+    fs::remove_dir_all(&f.state)?;
+    Ok(())
 }
 
 fn run(mut f: Fixture) -> Check {
@@ -163,6 +200,8 @@ fn run(mut f: Fixture) -> Check {
     let sibling_root = directory::private_directory()?;
     let mut sibling = Fixture::new(&sibling_root)?;
     let (other, _, _) = start(&mut sibling)?;
+    remove_contents()?;
+    healthy(&mut sibling, &other)?;
     let (host, project, id) = start(&mut f)?;
     let agent = f.launch(&project, id)?;
     let server = f.server()?;
@@ -173,7 +212,7 @@ fn run(mut f: Fixture) -> Check {
     match fs::rename(&f.state, &original) {
         Ok(()) => {
             fs::rename(&replacement.state, &f.state)?;
-            exited(log, &host, since)?;
+            exited(log, &host, since, DISPLACED)?;
             assert!(!f.live(&agent.process)?);
             assert!(!f.live(&server)?);
             assert_eq!(inventory(&f.state)?, expected);
@@ -197,7 +236,7 @@ fn run(mut f: Fixture) -> Check {
         let log = stderr(&sibling)?;
         let since = Instant::now();
         fs::remove_dir_all(&sibling.state)?;
-        exited(log, &other, since)?;
+        exited(log, &other, since, DISPLACED)?;
         assert!(!sibling.state.try_exists()?);
     }
     #[cfg(windows)]

@@ -172,7 +172,16 @@ impl Supervisor {
         match joined {
             Ok(Ok(ConnectionEnd::Stop(stop))) => return self.stop(host, stop),
             Ok(Ok(ConnectionEnd::Home(result))) => {
-                diagnostic!("State home was removed or replaced. Shutting down.");
+                use crate::runtime::live::HomeLoss;
+                match host.lease.home_loss() {
+                    Some(HomeLoss::Displaced) => {
+                        diagnostic!("State home was removed or replaced. Shutting down.")
+                    }
+                    Some(HomeLoss::KeyMissing) => diagnostic!(
+                        "State home machine credential is missing. Shutting down. Restore the original credential or initialize a new state home."
+                    ),
+                    None => (),
+                }
                 if let Err(error) = result {
                     host.watcher_failures.push(error);
                 }

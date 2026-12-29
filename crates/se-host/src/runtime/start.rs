@@ -222,6 +222,30 @@ fn check_schema(
     }
 }
 
+fn acquire_home(
+    directory: &std::path::Path,
+    deadline: &Deadline,
+) -> Result<(Files, super::live::HomeWatch, Arc<File>)> {
+    let files =
+        Files::open_with_policy(directory, FilePolicy::Host).map_err(|e| store_error(&e))?;
+    // Capture the key before startup work can race its removal. A home that
+    // has never had a readable key still gets a directory watch.
+    let home = super::live::HomeWatch::default();
+    if matches!(
+        files.readback(&directory.join("credential")),
+        Ok(Read::Present { .. })
+    ) {
+        home.record_key();
+    }
+    let lock_path = directory.join("runtime.lock");
+    let lock = present(
+        files.readback(&lock_path).map_err(|e| store_error(&e))?,
+        "runtime lock",
+    )?;
+    acquire_runtime_lease(&lock, directory, deadline)?;
+    Ok((files, home, Arc::new(lock)))
+}
+
 fn prepare(
     options: HostStart,
     blocking: BlockingPool,
@@ -229,15 +253,7 @@ fn prepare(
 ) -> Result<HostedRuntime> {
     deadline.remaining()?;
     check_limits(&options.limits)?;
-    let files = Files::open_with_policy(&options.state_directory, FilePolicy::Host)
-        .map_err(|e| store_error(&e))?;
-    let lock_path = options.state_directory.join("runtime.lock");
-    let lock = present(
-        files.readback(&lock_path).map_err(|e| store_error(&e))?,
-        "runtime lock",
-    )?;
-    acquire_runtime_lease(&lock, &options.state_directory, &deadline)?;
-    let lock = Arc::new(lock);
+    let (files, home, lock) = acquire_home(&options.state_directory, &deadline)?;
     let store_options = se_store::StoreOptions {
         state_directory: options.state_directory.clone(),
         busy_timeout: HOST_STORE_BUSY_TIMEOUT,
@@ -284,7 +300,7 @@ fn prepare(
             mode: se_store::LeaseMode::Host,
         },
         _lock: lock,
-        home: Default::default(),
+        home,
     });
     let peer =
         se_proc::native_ipc::observe_ipc_self().map_err(crate::client::lease::native_error)?;

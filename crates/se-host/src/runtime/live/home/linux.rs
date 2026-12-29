@@ -14,6 +14,8 @@ pub(super) fn subscribe(source: &NativeSourceWatch, home: &Path) -> io::Result<N
     let mut descriptors = BTreeMap::new();
     let mut parent = PathBuf::new();
     let mut pending: VecDeque<_> = home.iter().map(OsStr::to_owned).collect();
+    // The last edge watches the key in the resolved home itself.
+    pending.push_back(OsString::from("credential"));
     let mut links = 0;
     while let Some(part) = pending.pop_front() {
         if part == "/" {
