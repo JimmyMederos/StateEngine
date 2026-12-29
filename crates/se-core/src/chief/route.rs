@@ -80,7 +80,6 @@ impl AnyOp {
             | CaptainShow(_)
             | ProjectMove(_)
             | WorktreeRemove(_)
-            | DiagnosticBundle(_)
             | DoctorInspect(_)
             | DoctorRepair(_)
             | ProjectStatus(_)
@@ -116,16 +115,12 @@ impl AnyOp {
             | AgentWake(_)
             | DelegateStart(_)
             | DelegateCancel(_)
-            | StoreRestore(_)
-            | CredentialRecover(_)
             | StoreForget(_)
             | ProjectRemove(_)
             | AgentShow(_)
             | ConfigGet(_)
             | ConfigSet(_)
-            | HarnessAdd(_)
-            | DelegationSet(_)
-            | HarnessList(_)
+            | crate::home_owner_work!()
             | ConfigList(_) => None,
         }
     }

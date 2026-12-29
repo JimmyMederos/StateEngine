@@ -305,13 +305,7 @@ impl Kernel {
             AnyOp::EventRead(input) => complete_step(crate::ops::event::read(input, cx)),
             AnyOp::MessageList(input) => plan_message_list(self, input, cx),
             AnyOp::MessageInbox(input) => plan_message_inbox(self, input, cx),
-            AnyOp::DiagnosticBundle(_)
-            | AnyOp::StoreRestore(_)
-            | AnyOp::CredentialRecover(_)
-            | AnyOp::HarnessAdd(_)
-            | AnyOp::HarnessList(_)
-            | AnyOp::DelegationSet(_)
-            | AnyOp::MessageWait(_) => Err(home_owner_refused()),
+            crate::home_owner_work!() | AnyOp::MessageWait(_) => Err(home_owner_refused()),
             AnyOp::DoctorInspect(_) | AnyOp::DoctorRepair(_) => Err(doctor_refused()),
             AnyOp::ProjectInit(input) => Ok(OpStep::Custody(CustodyPlan::Initialize(input))),
             // The owner CLI route performs the native git identity proof and

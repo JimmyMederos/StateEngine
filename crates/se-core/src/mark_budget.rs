@@ -61,7 +61,6 @@ impl AnyOp {
             | Self::CaptainShow(_)
             | Self::ProjectMove(_)
             | Self::WorktreeRemove(_)
-            | Self::DiagnosticBundle(_)
             | Self::DoctorInspect(_)
             | Self::DoctorRepair(_)
             | Self::ProjectStatus(_)
@@ -96,16 +95,12 @@ impl AnyOp {
             | Self::AgentWake(_)
             | Self::DelegateStart(_)
             | Self::DelegateCancel(_)
-            | Self::StoreRestore(_)
-            | Self::CredentialRecover(_)
             | Self::StoreForget(_)
             | Self::ProjectRemove(_)
             | Self::AgentShow(_)
             | Self::ConfigGet(_)
             | Self::ConfigSet(_)
-            | Self::HarnessAdd(_)
-            | Self::DelegationSet(_)
-            | Self::HarnessList(_)
+            | crate::home_owner_work!()
             | Self::ConfigList(_) => None,
         }
     }
