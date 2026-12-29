@@ -276,7 +276,7 @@ fn left_behind(staged: &Path, error: &SeError, left: &str) -> SeError {
             error.body.message().trim_end_matches('.'),
             staged.display()
         ),
-        "Delete that staging file while no other `se` command uses this home, then retry.",
+        "While no other `se` command uses this home, check that the staging file is the one left here: it may have been replaced, and a staged credential has at most 32 bytes. Remove it only then, and retry.",
     )
     .with_committed(ErrorCommitted::Unknown)
 }

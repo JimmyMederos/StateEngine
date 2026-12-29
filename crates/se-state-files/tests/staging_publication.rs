@@ -271,6 +271,36 @@ fn retiring_staging_requires_a_fresh_empty_staging_name() -> Check {
     Ok(())
 }
 
+/// Another empty file at the staging name is not the one being retired.
+#[cfg(unix)]
+#[test]
+fn retiring_staging_keeps_an_empty_file_that_took_its_name() -> Check {
+    use std::os::unix::fs::MetadataExt;
+    let names = |root: &Path| -> std::io::Result<BTreeSet<PathBuf>> {
+        fs::read_dir(root)?
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect()
+    };
+    let scratch = ScratchDir::new("retire-replaced")?;
+    let state = scratch.state("state")?;
+    let original = state.create_staging(state.root())?;
+    let replacement = state.create_staging(state.root())?;
+    let (name, aside) = (original.path.clone(), state.root().join("aside"));
+    fs::rename(&name, &aside)?;
+    fs::rename(&replacement.path, &name)?;
+    let error = state
+        .retire_empty_staging(original)
+        .err()
+        .ok_or("a replacement was retired as the original staging file")?;
+    assert_eq!(error.code, StateFileErrorCode::LocationUnsafe);
+    assert_eq!(
+        fs::metadata(&name)?.ino(),
+        replacement.file.metadata()?.ino()
+    );
+    assert_eq!(names(state.root())?, BTreeSet::from([name, aside]));
+    Ok(())
+}
+
 #[test]
 fn owned_removal_verifies_the_digest_before_unlinking() -> Check {
     let scratch = ScratchDir::new("owned-remove")?;

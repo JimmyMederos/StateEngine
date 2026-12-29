@@ -98,6 +98,10 @@ impl OwnedFile {
         }
         os::Pin::open_staging(path).map(|pin| pin.map(Self))
     }
+    #[cfg(unix)]
+    pub(super) fn file(&self) -> &File {
+        self.0.file()
+    }
     /// Ensure a user-owned external directory (such as a provider config home)
     /// exists without requiring StateEngine's private `0700`/owner-only DACL
     /// policy on existing directories. Still refuses symlinks/reparse points
