@@ -93,7 +93,14 @@ async fn guest_autostart_guards_local_validation_without_leaking_to_next_request
 
     // Request #1: capability() auto-started the host, then local caller assertion fails.
     let first = tool_error_payload(dispatch(&mismatched_req, None, &mut backend).await)?;
+    assert_eq!(backend.principal_calls, 1);
     assert_eq!(first["code"], "usage-invalid-value", "{first}");
+    assert!(
+        first["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("project_id") && m.contains("bound value")),
+        "{first}"
+    );
     assert_eq!(first["committed"], "unknown", "{first}");
     assert!(
         !backend.request_started_host,
