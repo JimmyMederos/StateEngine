@@ -1,10 +1,13 @@
-//! Observe the parent entry, since an open home handle can delay delete-self.
+//! Watch the home name and its machine key. A directory pin can keep the
+//! name intact even when every removable file inside has been deleted.
 //! Events are hints only. Authority stays with the retained state root.
 use se_proc::{NativeSourceRoot, NativeSourceWatch, NativeWatchAction, NativeWatchEvents};
 use std::{io, path::Path};
 
 pub(super) struct Watch {
     source: NativeSourceWatch,
+    #[cfg(target_os = "macos")]
+    home_leaf: std::ffi::OsString,
     #[cfg(target_os = "linux")]
     names: linux::Names,
     #[cfg(target_os = "linux")]
@@ -19,12 +22,18 @@ mod linux;
 impl Watch {
     // Native setup and partial subscription cleanup both run on the pool.
     pub(super) fn arm(home: &Path) -> se_types::Result<Option<Self>> {
+        #[cfg(target_os = "macos")]
+        let Some(home_leaf) = home.file_name() else {
+            return Ok(None);
+        };
         let Ok(source) = NativeSourceWatch::new() else {
             return Ok(None);
         };
         match Self::subscribe(&source, home) {
             Ok(ready) => Ok(Some(Self {
                 source,
+                #[cfg(target_os = "macos")]
+                home_leaf: home_leaf.to_owned(),
                 #[cfg(target_os = "linux")]
                 names: ready.0,
                 #[cfg(target_os = "linux")]
@@ -57,10 +66,14 @@ impl Watch {
         source: &NativeSourceWatch,
         home: &Path,
     ) -> io::Result<std::sync::Arc<tokio::sync::Notify>> {
-        let parent = home
+        // Windows adds ancestor sentinels to a non-recursive subscription.
+        #[cfg(windows)]
+        let directory = home;
+        #[cfg(target_os = "macos")]
+        let directory = home
             .parent()
             .ok_or_else(|| io::Error::other("home has no parent"))?;
-        let root = NativeSourceRoot::open(&parent.canonicalize()?)?;
+        let root = NativeSourceRoot::open(&directory.canonicalize()?)?;
         let ready = std::sync::Arc::new(tokio::sync::Notify::new());
         let signal = ready.clone();
         source.set_signal(std::sync::Arc::new(move || signal.notify_one()))?;
@@ -68,7 +81,7 @@ impl Watch {
         let subscription = source.subscribe_tree(&root)?;
         #[cfg(windows)]
         let subscription = source.subscribe(&root, "")?;
-        subscription.ok_or_else(|| io::Error::other("home parent disappeared"))?;
+        subscription.ok_or_else(|| io::Error::other("home watch directory disappeared"))?;
         Ok(ready)
     }
 
@@ -112,7 +125,7 @@ impl Watch {
                         | NativeWatchAction::Overflow
                         | NativeWatchAction::RetiredAfterOverflow
                 ) {
-                    return Err(io::Error::other("home parent watch requires renewal"));
+                    return Err(io::Error::other("home watch requires renewal"));
                 }
                 #[cfg(target_os = "linux")]
                 if !event.name.is_empty()
@@ -123,16 +136,33 @@ impl Watch {
                 {
                     continue;
                 }
-                // A macOS tree subscription includes all descendant writes.
-                #[cfg(target_os = "macos")]
-                if Path::new(event.name).components().count() > 1 {
+                #[cfg(windows)]
+                if !event.name.is_empty() && !is_key(event.name) {
                     continue;
+                }
+                // The macOS stream is relative to the parent. Keep its direct
+                // children and only the machine key below our home.
+                #[cfg(target_os = "macos")]
+                {
+                    let mut parts = Path::new(event.name).iter();
+                    if let (Some(dir), Some(file)) = (parts.next(), parts.next())
+                        && (!dir.eq_ignore_ascii_case(&self.home_leaf)
+                            || !is_key(file)
+                            || parts.next().is_some())
+                    {
+                        continue;
+                    }
                 }
                 relevant = true;
             }
         }
-        Err(io::Error::other("home parent watch backlog"))
+        Err(io::Error::other("home watch backlog"))
     }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn is_key(name: &std::ffi::OsStr) -> bool {
+    name.eq_ignore_ascii_case(std::ffi::OsStr::new("credential"))
 }
 
 #[cfg(not(windows))]
@@ -174,3 +204,38 @@ impl std::fmt::Display for PendingWatch {
 }
 #[cfg(windows)]
 impl std::error::Error for PendingWatch {}
+
+#[cfg(test)]
+#[test]
+fn only_key_changes_in_the_home_wake_the_monitor() -> Result<(), Box<dyn std::error::Error>> {
+    use std::{fs, time::Duration};
+
+    let root = crate::test_directory::private_directory()?;
+    let home = root.join("state");
+    fs::create_dir(&home)?;
+    let key = home.join("credential");
+    fs::write(&key, b"fixture")?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let mut watch = {
+        let _entered = rt.enter();
+        Watch::arm(&home)?.ok_or("home watch unavailable")?
+    };
+    for name in ["state.db-wal", "state.db-shm", "endpoint.json"] {
+        fs::write(home.join(name), b"fixture")?;
+    }
+    let quiet = rt.block_on(async {
+        tokio::time::timeout(Duration::from_millis(250), watch.changed()).await
+    });
+    fs::rename(key, home.join("saved"))?;
+    let changed =
+        rt.block_on(async { tokio::time::timeout(Duration::from_secs(3), watch.changed()).await });
+    rt.block_on(watch.close(rt.handle()))?;
+    assert!(
+        quiet.is_err(),
+        "unrelated write woke the monitor: {quiet:?}"
+    );
+    changed??;
+    Ok(())
+}

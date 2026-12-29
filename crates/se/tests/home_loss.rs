@@ -132,6 +132,43 @@ fn idle_ancestor_rename() -> Check {
     exited(log, &host, since)
 }
 
+// Open database and lease handles can prevent a Windows tree removal from
+// reaching the directory itself. Keep that directory in place on every OS.
+fn remove_contents() -> Check {
+    let root = directory::private_directory()?;
+    let mut f = Fixture::new(&root)?;
+    let (host, project, id) = start(&mut f)?;
+    let agent = f.launch(&project, id)?;
+    let server = f.server()?;
+    f.turn(&agent.thread, 1)?;
+    let log = stderr(&f)?;
+    let since = Instant::now();
+    fs::remove_file(f.state.join("endpoint.json"))?;
+    fs::remove_file(f.state.join("credential"))?;
+    let mut pending = vec![f.state.clone()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                pending.push(entry.path());
+                continue;
+            }
+            match fs::remove_file(entry.path()) {
+                Ok(()) => (),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                #[cfg(windows)]
+                Err(error) if matches!(error.raw_os_error(), Some(5 | 32)) => (),
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    exited(log, &host, since)?;
+    assert!(!f.live(&agent.process)?);
+    assert!(!f.live(&server)?);
+    fs::remove_dir_all(&f.state)?;
+    Ok(())
+}
+
 fn run(mut f: Fixture) -> Check {
     #[cfg(target_os = "linux")]
     idle_ancestor_rename()?;
@@ -163,6 +200,8 @@ fn run(mut f: Fixture) -> Check {
     let sibling_root = directory::private_directory()?;
     let mut sibling = Fixture::new(&sibling_root)?;
     let (other, _, _) = start(&mut sibling)?;
+    remove_contents()?;
+    healthy(&mut sibling, &other)?;
     let (host, project, id) = start(&mut f)?;
     let agent = f.launch(&project, id)?;
     let server = f.server()?;
