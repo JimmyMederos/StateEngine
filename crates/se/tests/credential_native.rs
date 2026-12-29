@@ -123,6 +123,16 @@ fn absence_is_not_initialization() -> Check {
         .err()
         .ok_or("ordinary runtime allocated a missing credential")?;
     assert!(error.to_string().contains("credential is missing"));
+    assert_eq!(error.code(), se_types::Code::CredentialMissing);
+    assert!(matches!(
+        credential::refusal(&error),
+        Some(credential::Refusal::Missing)
+    ));
+    let remedy = error.body.remedy(&se_types::RenderCx::default())?;
+    for step in ["se credential recover", "se remove --all", "se init"] {
+        assert!(remedy.text.contains(step), "{}", remedy.text);
+    }
+    assert_eq!(error.committed(), se_types::ErrorCommitted::No);
     home.inventory(&[])
 }
 fn malformed_is_not_replaced() -> Check {
@@ -141,6 +151,14 @@ fn malformed_is_not_replaced() -> Check {
             "malformed credential accepted or replaced"
         );
         assert!(credential::require(&home.files()?).is_err());
+        let error = credential::check_start(&home.files()?)
+            .err()
+            .ok_or("invalid startup credential accepted")?;
+        assert_eq!(error.code(), se_types::Code::SourceUnreadable);
+        assert!(
+            matches!(credential::refusal(&error), Some(credential::Refusal::Unreadable(reason)) if !reason.is_empty())
+        );
+        assert_eq!(error.committed(), se_types::ErrorCommitted::No);
         assert!(
             fs::read(&path)? == prior,
             "corrupt bytes changed during refusal"

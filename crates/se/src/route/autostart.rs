@@ -151,9 +151,7 @@ pub(super) fn endpoint_with_origin(
                     refuse_inside_agent_job(cx)?;
                 }
                 let machine = super::identity::require_machine(files)?;
-                // A host started without it could be neither reached nor
-                // stopped, and would keep the home from being recovered.
-                super::setup::uncommitted(super::credential::require(files))?;
+                super::credential::check_start(files)?;
                 // Explicit callers size their own bound. An automatic start is the
                 // only point a command pays for the migration probe.
                 if origin == StartupOrigin::Automatic && migrating.is_none() {

@@ -335,7 +335,7 @@ fn a_recovered_home_starts_with_its_saved_work_and_keeps_its_new_credential() ->
 
     for start in [&["up"][..], &["up", "--foreground"]] {
         let output = f.command().args(start).output_executable()?;
-        let refused = refusal(&output, "source-unreadable")?;
+        let refused = refusal(&output, "credential-missing")?;
         assert!(
             refused["remedy"]["text"]
                 .as_str()

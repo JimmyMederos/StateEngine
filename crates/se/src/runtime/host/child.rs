@@ -1,4 +1,5 @@
 use super::*;
+use crate::route::{credential, files::Files};
 use se_config::config_policy::ConfigFile;
 use se_types::{HostEpoch, HostGeneration, NativePath, ProcessFields, ProcessInstance, Sha256};
 use sha2::{Digest, Sha256 as Hasher};
@@ -7,6 +8,9 @@ use std::{
     path::PathBuf,
 };
 
+pub(super) const MISSING_STAGE: &str = "machine credential missing";
+pub(super) const UNREADABLE_STAGE: &str = "machine credential unreadable";
+
 pub(super) fn receive(guard: se_proc::RuntimeBootstrap) -> Result<u8> {
     // An uncommitted native guard exits the process when dropped. Keep it in
     // this caller until the actual public refusal has reached its private
@@ -14,18 +18,24 @@ pub(super) fn receive(guard: se_proc::RuntimeBootstrap) -> Result<u8> {
     let mut guard = Some(guard);
     let result = receive_inner(&mut guard);
     if let (Err(error), Some(bootstrap)) = (&result, guard.as_mut()) {
-        let diagnostic = match error.body.remedy(&se_types::RenderCx::default()) {
-            Ok(remedy) => format!("{error}\n  fix: {}", remedy.text),
-            Err(render_error) => format!("{error}\n  remedy unreadable: {render_error}"),
-        };
-        let changed = matches!(
-            error.body.detail(),
-            se_types::Detail::StateConflict(conflict) if conflict.subject == "host configuration"
-        );
-        let stage = if changed {
-            CONFIGURATION_CHANGED_STAGE
-        } else {
-            "host preparation"
+        let (stage, diagnostic) = match credential::refusal(error) {
+            Some(credential::Refusal::Missing) => (MISSING_STAGE, error.to_string()),
+            Some(credential::Refusal::Unreadable(reason)) => (UNREADABLE_STAGE, reason.to_owned()),
+            None => {
+                let stage = match error.body.detail() {
+                    se_types::Detail::StateConflict(conflict)
+                        if conflict.subject == "host configuration" =>
+                    {
+                        CONFIGURATION_CHANGED_STAGE
+                    }
+                    _ => "host preparation",
+                };
+                let diagnostic = match error.body.remedy(&se_types::RenderCx::default()) {
+                    Ok(remedy) => format!("{error}\n  fix: {}", remedy.text),
+                    Err(render_error) => format!("{error}\n  remedy unreadable: {render_error}"),
+                };
+                (stage, diagnostic)
+            }
         };
         bootstrap
             .report_startup_failure(stage, &diagnostic)
@@ -162,6 +172,12 @@ struct ServeRequest {
     selection: Option<String>,
 }
 
+// Both foreground and detached hosts check their own home before process setup.
+fn check_credential(home: &std::path::Path) -> Result<()> {
+    let files = Files::open(home).map_err(|error| se_core::store_error::store_error(&error))?;
+    credential::check_start(&files)
+}
+
 fn serve(
     request: ServeRequest,
     guard: &mut Option<se_proc::RuntimeBootstrap>,
@@ -178,6 +194,7 @@ fn serve(
         instance,
         selection,
     } = request;
+    check_credential(&home)?;
     let mut phases = super::startup_log::StartupLog::success_phases(&home);
     note(&mut phases, "Host process preparation started");
     #[cfg(windows)]
@@ -195,11 +212,12 @@ fn serve(
         engine.block_on(async {
         let bound = startup_deadline(&state_home)?;
         note(&mut phases, "Host state preparation started");
-        let mut host = se_host::HostedRuntime::prepare(
+        let mut host = se_host::HostedRuntime::prepare_with_credential_check(
             initialized,
             host_start(home, epoch, maximum_sessions, blocking_jobs, origin.migration())?,
             engine.handle().clone(),
             &bound,
+            Some(credential::check_start),
         )
         .await?;
         note(&mut phases, "Host state preparation finished");
