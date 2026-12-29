@@ -231,6 +231,50 @@ fn finish_status_observation(
         .flatten())
 }
 
+fn merge_daemon_observation(
+    mut output: AnyOutput,
+    op: &AnyOp,
+    observed: Option<Result<AnyOutput>>,
+    ask_daemon: bool,
+) -> Result<AnyOutput> {
+    let Some(observed) = observed else {
+        return Ok(output);
+    };
+    let AnyOutput::ProjectStatus(status) = &mut output else {
+        return Ok(output);
+    };
+    // The direct native/store witness stays authoritative for status.
+    // The host's Atlas metadata and retained session faults come from the
+    // request that was already in flight during the build; the host is
+    // never bootstrapped here.
+    super::status::merge_resources(&mut status.value.runtime, &observed);
+    status.value.atlas = match &observed {
+        Ok(AnyOutput::ProjectStatus(live)) => {
+            merge_status_pending(&mut status.value.pending, &live.value.pending, op);
+            live.value.atlas.clone()
+        }
+        Ok(_) => se_core::ops::status::atlas_view(Err(scope::unreadable(
+            "Atlas status",
+            "the host returned a different operation family",
+        ))),
+        Err(error) => {
+            se_core::ops::status::atlas_view(Err(se_types::SeError::from(error.body.clone())))
+        }
+    };
+    local_read(
+        ask_daemon,
+        super::session_observation::merge_runtime_observation(output, observed),
+    )
+}
+
+fn local_read<T>(ask_daemon: bool, result: Result<T>) -> Result<T> {
+    if ask_daemon {
+        result.map_err(super::setup::after_prior_write)
+    } else {
+        super::setup::uncommitted(result)
+    }
+}
+
 pub(super) fn dispatch(
     req: RouteContext<'_>,
     op: &AnyOp,
@@ -247,7 +291,8 @@ pub(super) fn dispatch(
         observation_deadline,
     } = req;
     let AnyOp::ProjectStatus(request) = op else {
-        return Err(SeError::invalid("status operation", "project.status"));
+        return Err(SeError::invalid("status operation", "project.status")
+            .with_committed(se_types::ErrorCommitted::No));
     };
     // Ask the daemon concurrently with this process's own build. The local
     // build stays authoritative, so status is still honest when the daemon
@@ -300,47 +345,36 @@ pub(super) fn dispatch(
             observation_deadline,
         )
     });
-    let prepared = execute::finish_read(result, snapshot.close().map_err(|e| store_error(&e)))?;
-    let mut output = super::session_observation::finish(prepared, &cx.home)?;
+    let prepared = local_read(
+        ask_daemon,
+        execute::finish_read(result, snapshot.close().map_err(|e| store_error(&e))),
+    )?;
+    let mut output = local_read(
+        ask_daemon,
+        super::session_observation::finish(prepared, &cx.home),
+    )?;
     // None means nothing was asked, so there is nothing to merge and no
     // invented error: a read that never needs the host behaves exactly as it
     // did before this overlap existed.
     #[cfg(any(windows, target_os = "macos"))]
-    let observed = finish_status_observation(pending, early, cx, &output)?;
+    let observed = local_read(
+        ask_daemon,
+        finish_status_observation(pending, early, cx, &output),
+    )?;
     #[cfg(not(any(windows, target_os = "macos")))]
-    let observed = pending
-        .map(|pending| pending.finish(daemon_answer_is_used(cx, &output)))
-        .transpose()?
-        .flatten();
+    let observed = local_read(
+        ask_daemon,
+        pending
+            .map(|pending| pending.finish(daemon_answer_is_used(cx, &output)))
+            .transpose(),
+    )?
+    .flatten();
     super::status::host_peers(&mut output, observed.as_ref(), &caller.admission);
-    let mut service_observation = None;
-    if let Some(observed) = observed
-        && let AnyOutput::ProjectStatus(status) = &mut output
-    {
-        // The direct native/store witness stays authoritative for status.
-        // The host's Atlas metadata and retained session faults come from the
-        // request that was already in flight during the build; the host is
-        // never bootstrapped here.
-        super::status::merge_resources(&mut status.value.runtime, &observed);
-        status.value.atlas = match &observed {
-            Ok(AnyOutput::ProjectStatus(live)) => {
-                merge_status_pending(&mut status.value.pending, &live.value.pending, op);
-                live.value.atlas.clone()
-            }
-            Ok(_) => se_core::ops::status::atlas_view(Err(scope::unreadable(
-                "Atlas status",
-                "the host returned a different operation family",
-            ))),
-            Err(error) => {
-                se_core::ops::status::atlas_view(Err(se_types::SeError::from(error.body.clone())))
-            }
-        };
-        service_observation = Some(observed);
-    }
-    if let Some(live) = service_observation {
-        output = super::session_observation::merge_runtime_observation(output, live)?;
-    }
-    super::status::finish(cx, reader, output, &caller.admission)
+    output = merge_daemon_observation(output, op, observed, ask_daemon)?;
+    local_read(
+        ask_daemon,
+        super::status::finish(cx, reader, output, &caller.admission),
+    )
 }
 
 #[cfg(test)]

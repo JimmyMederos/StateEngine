@@ -165,3 +165,14 @@ pub(crate) fn encode_prefixed_token(
 #[cfg(all(test, feature = "listener"))]
 #[path = "../tests/support/acp_correction_independent.rs"]
 mod acp_correction_independent;
+
+/// After a prior state or configuration write, upgrade default `committed: "no"`
+/// refusals to `committed: "unknown"` while preserving `committed: "yes"` verbatim.
+#[cfg(any(feature = "runtime", feature = "listener"))]
+pub(crate) fn guard_prior_write(prior_write: bool, error: se_types::SeError) -> se_types::SeError {
+    if prior_write && error.committed() == se_types::ErrorCommitted::No {
+        error.with_committed(se_types::ErrorCommitted::Unknown)
+    } else {
+        error
+    }
+}

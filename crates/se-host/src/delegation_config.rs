@@ -377,7 +377,7 @@ pub(crate) async fn execute(
         context.live_config.clone(),
         context.custody.get().cloned(),
     );
-    let output = context
+    let (output, changed) = context
         .blocking
         .run(BlockingClass::Foreground, deadline, move || {
             set_blocking(&state_dir, &live, custody.as_deref(), input)
@@ -388,6 +388,11 @@ pub(crate) async fn execute(
         output: output.into(),
         write_timings: None,
         committed: None,
+        reply_committed: Some(if changed {
+            se_types::ErrorCommitted::Yes
+        } else {
+            se_types::ErrorCommitted::No
+        }),
         capture_commits: Vec::new(),
         capture_keys: Vec::new(),
     })
@@ -399,7 +404,7 @@ fn set_blocking(
     live: &LiveConfig,
     custody: Option<&dyn crate::runtime::CustodyExecutor>,
     input: DelegationSet,
-) -> Result<DelegationSetOutput> {
+) -> Result<(DelegationSetOutput, bool)> {
     let _guard = live.lock_write()?;
     let path = require_home_bound_live_file(state_dir, live)?;
     let mut pin = se_proc::OwnedFile::open(&path)
@@ -415,13 +420,16 @@ fn set_blocking(
             edited.bytes.as_bytes(),
         )?;
         if let Some(custody) = custody {
-            custody.reload_configuration(edited.updated.clone())?;
+            custody
+                .reload_configuration(edited.updated.clone())
+                .map_err(|e| crate::guard_prior_write(true, e))?;
         }
         live.replace_published(
             edited.updated.clone(),
             path.clone(),
             edited.bytes.as_bytes(),
-        )?;
+        )
+        .map_err(|e| crate::guard_prior_write(true, e))?;
     } else if let Some(prior_bytes) = prior.as_deref()
         && live.file()?.is_none()
     {
@@ -430,7 +438,7 @@ fn set_blocking(
         }
         live.replace_published(edited.updated.clone(), path.clone(), prior_bytes)?;
     }
-    Ok(edited.output(&input, &path))
+    Ok((edited.output(&input, &path), edited.changed))
 }
 
 #[cfg(feature = "listener")]
@@ -495,6 +503,7 @@ pub(crate) async fn execute_read(
         output,
         write_timings: None,
         committed: None,
+        reply_committed: None,
         capture_commits: Vec::new(),
         capture_keys: Vec::new(),
     })

@@ -184,17 +184,19 @@ pub(crate) fn committed_event<R: Snapshot>(
     read: &mut R,
     receipt: &CommitReceipt,
 ) -> Result<StoredEvent> {
+    let committed = |error: se_types::SeError| error.with_committed(se_types::ErrorCommitted::Yes);
     let event = scope::require_present(
         read.event(receipt.primary_event.clone())
-            .map_err(|e| store_error(&e))?,
+            .map_err(|e| committed(store_error(&e)))?,
         "receipt primary event",
         scope::COMMITTED_READ_RECOVERY,
-    )?;
+    )
+    .map_err(committed)?;
     if event.writer.kind() != receipt.writer.kind() || event.durability != receipt.durability {
-        return Err(scope::unreadable(
+        return Err(committed(scope::unreadable(
             "commit receipt",
             "stored writer/durability differs from the actual receipt",
-        ));
+        )));
     }
     Ok(event)
 }

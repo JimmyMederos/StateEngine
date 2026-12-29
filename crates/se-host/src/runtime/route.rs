@@ -10,13 +10,18 @@ use crate::client::{
     lease::{self, Deadline},
 };
 use crate::{
-    AuthorizedConnection, HandshakeInput, IpcConnection, IpcRequest, IpcResponse, IpcResult,
-    OperationOutput, PendingIpcHandshake, PresentedAuthority,
+    AuthorizedConnection, HandshakeInput, IpcConnection, IpcRequest, OperationOutput,
+    PendingIpcHandshake, PresentedAuthority,
 };
-use se_types::{ErrorEnvelope, RenderCx, Result, SeError};
+use se_types::{Result, SeError};
 use std::time::Instant;
 
 mod greeting;
+mod reply;
+
+use reply::ReplyCommitKind;
+pub(crate) use reply::encode_executed;
+pub(super) use reply::{encode_output, envelope};
 
 pub enum AcceptedPeer {
     Operation(Box<HostedConnection>),
@@ -59,6 +64,7 @@ pub struct AdmittedExchange {
     pub(super) connection: HostedConnection,
     pub(super) request_id: u64,
     route: Option<Result<RouteChoice>>,
+    reply_kind: ReplyCommitKind,
     /// An owner terminal's launch sign-in, scoped around this call's execution.
     pub(super) sign_in: Option<crate::launch_sign_in::SignIn>,
     admission: se_core::ops::HostPhaseSpan,
@@ -267,10 +273,43 @@ impl HostedRouter {
                 Ok((connection, call))
             })
             .await?;
+        let reply_kind = match &route {
+            Ok(RouteChoice::Core(call)) => match call.as_ref() {
+                RoutedCall::Prepared(prepared) => {
+                    if prepared.is_pure_read() {
+                        ReplyCommitKind::PureRead
+                    } else {
+                        ReplyCommitKind::Mutating
+                    }
+                }
+                RoutedCall::Deferred { admitted, .. } => match &admitted.input {
+                    HostedInput::Operation(op)
+                        if matches!(
+                            op.as_ref(),
+                            se_core::ops::AnyOp::ProjectStatus(_)
+                                | se_core::ops::AnyOp::AgentShow(_)
+                                | se_core::ops::AnyOp::AgentList(_)
+                        ) =>
+                    {
+                        ReplyCommitKind::ReadWithReconcile
+                    }
+                    HostedInput::Operation(op)
+                        if op.meta().effect == se_core::registry::Effect::Read =>
+                    {
+                        ReplyCommitKind::PureRead
+                    }
+                    HostedInput::Operation(_) | HostedInput::Capture(_) => {
+                        ReplyCommitKind::Mutating
+                    }
+                },
+            },
+            _ => ReplyCommitKind::Mutating,
+        };
         Ok(Some(AdmittedExchange {
             connection,
             request_id,
             route: Some(route),
+            reply_kind,
             sign_in,
             admission,
             admitted_at,
@@ -287,42 +326,6 @@ impl AdmittedExchange {
         self.connection.connection.wait_for_peer_close().await
     }
 
-    #[cfg(feature = "remote")]
-    pub(crate) async fn reply_owner(
-        self,
-        result: Result<crate::remote::OwnerOutput>,
-        deadline: &Deadline,
-    ) -> Result<HostedConnection> {
-        self.reply_ipc_result(result, deadline).await
-    }
-    pub(crate) async fn reply_external(
-        self,
-        result: Result<OperationOutput>,
-        deadline: &Deadline,
-    ) -> Result<HostedConnection> {
-        self.reply_ipc_result(result, deadline).await
-    }
-    async fn reply_ipc_result(
-        mut self,
-        result: Result<impl Into<IpcResult>>,
-        deadline: &Deadline,
-    ) -> Result<HostedConnection> {
-        let result = match result {
-            Ok(value) => value.into(),
-            Err(error) => IpcResult::Error(envelope(&error)?),
-        };
-        let response = IpcResponse {
-            version: se_types::API_VERSION,
-            request_id: self.request_id,
-            generation: self.connection.connection.negotiated().generation,
-            result,
-        };
-        self.connection
-            .connection
-            .reply_or_error(response, deadline, true, |error| envelope(&error))
-            .await?;
-        Ok(self.connection)
-    }
     pub(super) fn take_route(&mut self) -> Result<RouteChoice> {
         self.route.take().ok_or_else(consumed)?
     }
@@ -333,113 +336,6 @@ impl AdmittedExchange {
         }
         self.route = Some(Ok(route));
         Err(consumed())
-    }
-
-    /// The original id/API/G are taken from the admitted exchange. A complete
-    /// response is budgeted and written once; an incomplete write consumes it.
-    pub async fn reply(
-        self,
-        output: Result<ExecutedCall>,
-        deadline: &Deadline,
-    ) -> Result<HostedConnection> {
-        self.reply_with_error(output, deadline, None).await
-    }
-    pub(crate) async fn reply_draining(
-        self,
-        output: Result<ExecutedCall>,
-        deadline: &Deadline,
-    ) -> Result<HostedConnection> {
-        match deadline.remaining() {
-            Ok(_) => self.reply(output, deadline).await,
-            Err(expired) => {
-                // Report known finish facts using the existing finite transport
-                // cleanup allowance; neither execution nor storage is renewed.
-                self.reply_with_error(output, &super::shutdown::cleanup_deadline()?, Some(expired))
-                    .await
-            }
-        }
-    }
-    async fn reply_with_error(
-        self,
-        output: Result<ExecutedCall>,
-        deadline: &Deadline,
-        unavailable: Option<SeError>,
-    ) -> Result<HostedConnection> {
-        // An execution error already carries its authoritative outcome. Only a
-        // completed output needs conversion when the shutdown budget expired.
-        let unavailable = output.as_ref().ok().and(unavailable);
-        let mut connection = self.connection;
-        let committed = output
-            .as_ref()
-            .ok()
-            .and_then(|completed| completed.committed.clone());
-        let capture_keys = output
-            .as_ref()
-            .ok()
-            .map(|completed| completed.capture_keys.clone())
-            .unwrap_or_default();
-        let capture_events: Vec<_> = output
-            .as_ref()
-            .ok()
-            .into_iter()
-            .flat_map(|completed| &completed.capture_commits)
-            .map(|commit| commit.event_id.clone())
-            .collect();
-        let supports_atlas_ask = connection
-            .connection
-            .client_supports(crate::CAPABILITY_ATLAS_ASK);
-        let result = match output {
-            Ok(mut completed) => {
-                if !supports_atlas_ask {
-                    crate::ipc::downgrade_legacy_atlas_output(&mut completed.output);
-                }
-                completed.host_phases.admission = Some(self.admission);
-                completed.host_phases.admitted_to_encode_us =
-                    Some(timings::micros(self.admitted_at.elapsed()));
-                encode_executed(completed).map(|o| IpcResult::Output(Box::new(o)))
-            }
-            Err(error) => {
-                let error = crate::ipc::downgrade_legacy_atlas_error(error, supports_atlas_ask);
-                envelope(&error).map(IpcResult::Error)
-            }
-        };
-        let response_error = |error: SeError| {
-            let error = committed
-                .as_ref()
-                .map_or(error.body.clone().into(), |known| {
-                    known.response_error(error)
-                });
-            if !capture_events.is_empty() {
-                SeError::new(se_types::Detail::CaptureIncomplete(
-                    se_types::details::CaptureIncomplete {
-                        committed_events: capture_events.clone(),
-                        natural_keys: capture_keys.clone(),
-                        reason: error.to_string(),
-                    },
-                ))
-                .with_cause(error)
-            } else {
-                error
-            }
-        };
-        let result = match (result, unavailable) {
-            (_, Some(expired)) => IpcResult::Error(envelope(&response_error(expired))?),
-            (Ok(result), None) => result,
-            (Err(error), None) => IpcResult::Error(envelope(&response_error(error))?),
-        };
-        let response = IpcResponse {
-            version: se_types::API_VERSION,
-            request_id: self.request_id,
-            generation: connection.connection.negotiated().generation,
-            result,
-        };
-        connection
-            .connection
-            .reply_or_error(response, deadline, true, |error| {
-                envelope(&response_error(error))
-            })
-            .await?;
-        Ok(connection)
     }
 }
 fn consumed() -> SeError {
@@ -512,6 +408,7 @@ fn route(
     deadline: Deadline,
     admitted_at: Instant,
 ) -> Result<RouteChoice> {
+    let pre_plan = |error: SeError| error.with_committed(se_types::ErrorCommitted::No);
     let scoped = RouteScope {
         context,
         connection,
@@ -523,18 +420,20 @@ fn route(
         AdmissionContext::refuse_act_as_off_operation(wire.cli_selections.as_ref())?;
     }
     let (raw, hook) = match wire.request {
-        IpcRequest::Adopt(input) => return scoped.adopt(input),
+        IpcRequest::Adopt(input) => return scoped.adopt(input).map_err(pre_plan),
         #[cfg(feature = "remote")]
-        IpcRequest::RemoteOwner(input) => return scoped.owner(*input),
+        IpcRequest::RemoteOwner(input) => return scoped.owner(*input).map_err(pre_plan),
         IpcRequest::External(input) => {
-            let call = context.admit_external(
-                connection.connection.peer(),
-                connection.connection.connection_authority(),
-                wire.authority.as_ref(),
-                &connection.grant,
-                wire.presence.as_ref(),
-                *input,
-            )?;
+            let call = context
+                .admit_external(
+                    connection.connection.peer(),
+                    connection.connection.connection_authority(),
+                    wire.authority.as_ref(),
+                    &connection.grant,
+                    wire.presence.as_ref(),
+                    *input,
+                )
+                .map_err(pre_plan)?;
             return Ok(RouteChoice::External(Box::new(call)));
         }
         IpcRequest::Subscribe(input) => {
@@ -553,7 +452,8 @@ fn route(
                         .get(),
                 },
                 *input,
-            )?;
+            )
+            .map_err(pre_plan)?;
             return Ok(RouteChoice::Subscribe(Box::new(call)));
         }
         IpcRequest::Operation(raw) => {
@@ -643,54 +543,6 @@ fn prepare_route(
     }
 }
 
-/// The one completed-output encoding shared by IPC and loopback MCP replies.
-pub(crate) fn encode_executed(completed: ExecutedCall) -> Result<OperationOutput> {
-    let output = match completed.write_timings {
-        Some(measured) => {
-            let timings = se_core::ops::ReceiptWriteTimings::from_store(&measured);
-            timings.validate()?;
-            completed.output.with_write_timings(timings)
-        }
-        None => completed.output,
-    }
-    .with_capture_commits(completed.capture_commits)?
-    .with_host_phases(completed.host_phases);
-    encode_output(output)
-}
-
-// The canonical value fixes nested field order on the wire. Deserialize the
-// public window directly from that value without cloning its object tree.
-pub(super) fn encode_output(output: se_core::ops::AnyOutput) -> Result<OperationOutput> {
-    use serde::Deserialize;
-    let schema = output.family().schema();
-    let value = serde_json::to_value(output)
-        .map_err(|e| se_core::scope::unreadable("core output encoding", &e.to_string()))?;
-    let window = value
-        .get("window")
-        .map(se_types::Window::deserialize)
-        .transpose()
-        .map_err(|_| SeError::invalid("core output window", "the canonical complete Window"))?;
-    Ok(OperationOutput {
-        schema,
-        value,
-        window,
-    })
-}
-pub(super) fn envelope(error: &SeError) -> Result<ErrorEnvelope> {
-    // The store cause is local. Preserve its reread instruction across IPC
-    // without making clients interpret a rendered diagnostic.
-    let mut body = error.body.clone();
-    if matches!(body.detail(), se_types::Detail::SourceUnreadable(_))
-        && error
-            .cause
-            .as_deref()
-            .and_then(|e| e.downcast_ref::<se_store::StoreError>())
-            .is_some_and(|e| e.code == se_store::StoreErrorCode::SourceChanged)
-    {
-        body = body.with_retry(se_types::Retry::AfterReread);
-    }
-    ErrorEnvelope::new(body, &RenderCx::default())
-}
 impl HostedRouter {
     /// Loopback MCP: admit on the blocking pool exactly as IPC does, then run
     /// the same executor. A known commit survives a later encoding failure.

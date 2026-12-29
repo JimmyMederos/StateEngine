@@ -10,65 +10,75 @@ pub(crate) fn execute_bounded(
     input: Input,
     bound: &Deadline,
 ) -> Result<se_host::remote::OwnerOutput> {
-    bound.remaining()?;
-    if cx.session.is_some() {
-        return Err(SeError::invalid(
-            "remote authority control",
-            "native human presence; session authority cannot pair or expose a listener",
-        ));
-    }
-    let mut setup = setup::inspect_phase(&cx.home, Some(bound))?;
-    bound.remaining()?;
+    let mut setup = setup::uncommitted((|| {
+        bound.remaining()?;
+        if cx.session.is_some() {
+            return Err(SeError::invalid(
+                "remote authority control",
+                "native human presence; session authority cannot pair or expose a listener",
+            ));
+        }
+        let setup = setup::inspect_phase(&cx.home, Some(bound))?;
+        bound.remaining()?;
+        Ok(setup)
+    })())?;
+    let mut bootstrapped = false;
     if matches!(setup, setup::Setup::Absent(_)) && input.is_bootstrap() {
         bootstrap_default_workspace(cx)?;
-        setup = setup::inspect_phase(&cx.home, Some(bound))?;
+        bootstrapped = true;
+        setup = setup::inspect_phase(&cx.home, Some(bound)).map_err(setup::after_prior_write)?;
     }
-    bound.remaining()?;
-    let setup::Setup::Present((files, (reader, phase))) = setup else {
-        return Err(setup::required(cx));
+    let pre_bootstrap = |result: Result<_>| {
+        if bootstrapped {
+            result.map_err(setup::after_prior_write)
+        } else {
+            setup::uncommitted(result)
+        }
     };
-    let caller = admit_caller(cx, phase, &files, bound)?;
-    bound.remaining()?;
-    if input.requires_terminal() {
-        se_core::admission::require_human_terminal(
-            "remote authority control",
-            &caller.admission,
-            &caller.terminal,
-        )?;
-    }
-    let owner = caller.owner.as_ref().ok_or_else(|| {
-        SeError::invalid(
-            "remote authority control",
-            "an independently observed native human Owner",
-        )
-    })?;
-    let bootstrap = input.is_bootstrap();
-    let input = input.resolve();
-    input.validate()?;
-    drop(reader);
-    bound.remaining()?;
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    let mut diagnostic = |_: &str| Ok(());
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    let endpoint = autostart::endpoint(cx, &files, bound, &mut diagnostic)?;
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-    let endpoint = scope::require_present(
-        execute::endpoint(&files)?,
-        "remote control host",
-        "Start the existing native host before remote setup on this platform.",
-    )?;
-    restore_image_caches(cx, &endpoint, bound)?;
+    let (files, owner, bootstrap, input) = pre_bootstrap((|| {
+        bound.remaining()?;
+        let setup::Setup::Present((files, (reader, phase))) = setup else {
+            return Err(setup::required(cx));
+        };
+        let caller = admit_caller(cx, phase, &files, bound)?;
+        bound.remaining()?;
+        if input.requires_terminal() {
+            se_core::admission::require_human_terminal(
+                "remote authority control",
+                &caller.admission,
+                &caller.terminal,
+            )?;
+        }
+        let owner = caller.owner.ok_or_else(|| {
+            SeError::invalid(
+                "remote authority control",
+                "an independently observed native human Owner",
+            )
+        })?;
+        let bootstrap = input.is_bootstrap();
+        let input = input.resolve();
+        input.validate()?;
+        drop(reader);
+        bound.remaining()?;
+        Ok((files, owner, bootstrap, input))
+    })())?;
+    let (endpoint, started_host) =
+        resolve_owner_endpoint(cx, &files, bound).map_err(|e| guard_prior(bootstrapped, e))?;
+    let prior_write = bootstrapped || started_host;
+    restore_image_caches(cx, &endpoint, bound).map_err(|e| guard_prior(prior_write, e))?;
     let output = crate::ipc::forward_owner(
         &endpoint,
-        execute::credential(cx, &files)?,
+        execute::credential(cx, &files).map_err(|e| guard_prior(prior_write, e))?,
         input,
         owner.native_observation(),
         &ClientOptions {
             expected_generation: Some(endpoint.generation),
-            timeout: bound.remaining()?,
+            timeout: bound.remaining().map_err(|e| guard_prior(prior_write, e))?,
             cancelled: bound.cancelled(),
         },
-    )?;
+        crate::ipc::PreReplyPolicy::from_autostart(started_host),
+    )
+    .map_err(|e| guard_prior(bootstrapped, e))?;
     if bootstrap
         && let Err(error) = se_proc::native_ipc::publish_remote_image_cache(
             &cx.home,
@@ -81,6 +91,35 @@ pub(crate) fn execute_bounded(
         );
     }
     Ok(output)
+}
+fn guard_prior(prior: bool, error: SeError) -> SeError {
+    if prior {
+        setup::after_prior_write(error)
+    } else {
+        error
+    }
+}
+fn resolve_owner_endpoint(
+    cx: &Bootstrap,
+    files: &files::Files,
+    bound: &Deadline,
+) -> Result<(se_host::EndpointRecord, bool)> {
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    {
+        let mut diagnostic = |_: &str| Ok(());
+        let host = autostart::endpoint_status(cx, files, bound, &mut diagnostic)?;
+        Ok((host.endpoint, host.started))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        let _ = (cx, bound);
+        let endpoint = scope::require_present(
+            execute::endpoint(files)?,
+            "remote control host",
+            "Start the existing native host before remote setup on this platform.",
+        )?;
+        Ok((endpoint, false))
+    }
 }
 fn bootstrap_default_workspace(cx: &Bootstrap) -> Result<()> {
     let workspace = cx.home.join("workspaces/default");

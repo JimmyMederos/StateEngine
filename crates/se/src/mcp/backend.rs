@@ -16,8 +16,9 @@ use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Instant};
 
 pub struct Backend {
     home: Option<PathBuf>,
-    client: Option<crate::ipc::SessionForwarder>,
+    client: Option<crate::ipc::session::SessionForwarder>,
     warmed: bool,
+    guest_started_host: bool,
     managed_hash: Option<[u8; 32]>,
     /// Bound principal per capability digest. The credential's project and
     /// agent binding is fixed for the credential's life, so one authenticated
@@ -32,6 +33,7 @@ impl Backend {
             home,
             client: None,
             warmed: false,
+            guest_started_host: false,
             managed_hash: None,
             principals: HashMap::new(),
         }
@@ -42,6 +44,7 @@ impl Backend {
         metadata: Option<&serde_json::Value>,
         supplied: Option<Arc<Secret>>,
     ) -> Result<Option<Arc<Secret>>> {
+        self.guest_started_host = false;
         if let Some(metadata) = metadata {
             let object = metadata
                 .as_object()
@@ -65,13 +68,19 @@ impl Backend {
             return Ok(supplied);
         }
         if std::env::var_os("SE_SESSION").is_none() {
-            self.ensure_guest(Instant::now())?;
+            let mut started_host = false;
+            let ensured = self.ensure_guest(Instant::now(), &mut started_host);
+            self.guest_started_host |= started_host;
+            ensured?;
+            let policy = crate::ipc::PreReplyPolicy::from_autostart(self.guest_started_host);
             return self
                 .client
                 .as_ref()
-                .and_then(crate::ipc::SessionForwarder::guest_ticket)
+                .and_then(crate::ipc::session::SessionForwarder::guest_ticket)
                 .map(|ticket| Some(Arc::clone(&ticket.secret)))
-                .ok_or_else(|| invalid_capability("host did not issue a guest ticket"));
+                .ok_or_else(|| {
+                    policy.map_pre_reply(invalid_capability("host did not issue a guest ticket"))
+                });
         }
         let home = crate::bootstrap::state_home(self.home.clone())?;
         let secret = crate::bootstrap::session_input(&home)?
@@ -85,14 +94,21 @@ impl Backend {
         Ok(Some(Arc::new(secret)))
     }
     fn drop_leased(&mut self) {
-        self.client.take_if(|client| client.is_leased());
+        if self.client.take_if(|client| client.is_leased()).is_some() {
+            self.guest_started_host = false;
+        }
     }
     /// A fresh authenticated read on every call: the contract is liveness, so
     /// this deliberately does not read the principal memo. During launch, a
     /// verified `Prepared` pin returns `SessionNotActive` (never for revoked,
     /// expired, fenced or wrong-purpose pins), allowing discovery before C3 commits.
     pub fn check_session(&mut self, secret: &Secret) -> Result<()> {
-        match self.call_once(secret, AnyOp::ProjectStatus(ProjectStatus::default())) {
+        let mut started_host = std::mem::take(&mut self.guest_started_host);
+        match self.call_once(
+            secret,
+            AnyOp::ProjectStatus(ProjectStatus::default()),
+            &mut started_host,
+        ) {
             Ok(_) => Ok(()),
             Err(error) if is_session_not_active(&error) => Ok(()),
             Err(error) => Err(error),
@@ -108,7 +124,7 @@ impl Backend {
         if let Some(ticket) = self
             .client
             .as_ref()
-            .and_then(crate::ipc::SessionForwarder::guest_ticket)
+            .and_then(crate::ipc::session::SessionForwarder::guest_ticket)
             && ticket.secret.expose() == secret.expose()
         {
             return Ok(McpPrincipal {
@@ -149,6 +165,7 @@ impl Backend {
         secret: &Secret,
         operation: &AnyOp,
         started: Instant,
+        started_host: &mut bool,
     ) -> Result<()> {
         // An incomplete exchange consumed the retained channel; rediscover.
         self.client.take_if(|client| client.is_consumed());
@@ -158,16 +175,19 @@ impl Backend {
         let cold = !self.warmed;
         let connected = super::connect::session(|limit| {
             let autostart = std::env::var_os("SE_SESSION").is_some();
-            let (endpoint, mut options, _) = discover_endpoint(
+            let discovered = discover_endpoint(
                 self.home.clone(),
                 autostart.then_some(operation),
                 started,
                 limit,
             )?;
+            *started_host |= discovered.started_host;
+            let mut options = discovered.options;
+            let endpoint = discovered.endpoint;
             let attempt = if cold {
-                crate::ipc::SessionForwarder::connect_cold(&endpoint, secret, &options)
+                crate::ipc::session::SessionForwarder::connect_cold(&endpoint, secret, &options)
             } else {
-                crate::ipc::SessionForwarder::connect(&endpoint, secret, &options)
+                crate::ipc::session::SessionForwarder::connect(&endpoint, secret, &options)
             };
             match attempt {
                 Err(error) if expired_session(&error) && autostart => {
@@ -176,10 +196,15 @@ impl Backend {
                     if let Some(limit) = limit {
                         options.timeout = options.timeout.min(limit.remaining()?);
                     }
-                    crate::ipc::SessionForwarder::connect_renewed(&endpoint, secret, &options, cold)
+                    crate::ipc::session::SessionForwarder::connect_renewed(
+                        &endpoint, secret, &options, cold,
+                    )
                 }
                 other => other,
             }
+        });
+        let connected = connected.map_err(|e| {
+            crate::ipc::PreReplyPolicy::from_autostart(*started_host).map_pre_reply(e)
         })?;
         self.client = Some(connected);
         self.warmed = true;
@@ -189,11 +214,14 @@ impl Backend {
     pub fn call(&mut self, secret: &Secret, operation: AnyOp) -> Result<serde_json::Value> {
         let started = Instant::now();
         let launched = self.managed_hash == Some(Sha256::digest(secret.expose()).into());
+        let mut started_host = std::mem::take(&mut self.guest_started_host);
         loop {
-            match self.call_once(secret, operation.clone()) {
+            match self.call_once(secret, operation.clone(), &mut started_host) {
                 Err(error) if is_session_not_active(&error) && launched => {
                     let mut options = crate::route::execute::options();
-                    charge_elapsed(&mut options, started)?;
+                    charge_elapsed(&mut options, started).map_err(|e| {
+                        crate::ipc::PreReplyPolicy::from_autostart(started_host).map_pre_reply(e)
+                    })?;
                     std::thread::sleep(options.timeout.min(std::time::Duration::from_millis(25)));
                 }
                 other => return other,
@@ -201,13 +229,19 @@ impl Backend {
         }
     }
 
-    fn call_once(&mut self, secret: &Secret, operation: AnyOp) -> Result<serde_json::Value> {
+    fn call_once(
+        &mut self,
+        secret: &Secret,
+        operation: AnyOp,
+        started_host: &mut bool,
+    ) -> Result<serde_json::Value> {
         let mut options = crate::route::execute::options();
         let started = Instant::now();
-        self.ensure_client(secret, &operation, started)?;
+        self.ensure_client(secret, &operation, started, started_host)?;
+        let policy = crate::ipc::PreReplyPolicy::from_autostart(*started_host);
         // Discovery/authentication consume this call's original budget too.
         options.timeout = crate::ipc::mcp_timeout(&operation);
-        charge_elapsed(&mut options, started)?;
+        charge_elapsed(&mut options, started).map_err(|e| policy.map_pre_reply(e))?;
         let guest_project = self.client.as_ref().and_then(|client| {
             client.guest_ticket().and_then(|ticket| {
                 (ticket.secret.expose() == secret.expose()).then(|| ticket.project.clone())
@@ -216,26 +250,36 @@ impl Backend {
         let first = self
             .client
             .as_mut()
-            .ok_or_else(|| se_types::SeError::invalid("MCP IPC", "the retained session channel"))?
-            .forward(secret, operation.clone(), &options);
+            .ok_or_else(|| {
+                policy.map_pre_reply(se_types::SeError::invalid(
+                    "MCP IPC",
+                    "the retained session channel",
+                ))
+            })?
+            .forward(secret, operation.clone(), &options, policy);
         let output = match first {
             Err(error)
                 if guest_project.is_some()
                     && operation.meta().effect == se_core::registry::Effect::Read
                     && error.code() == se_types::Code::IpcUnavailable =>
             {
-                self.reconnect_guest(guest_project.as_ref(), operation, started)?
+                self.reconnect_guest(guest_project.as_ref(), operation, started, started_host)?
             }
             Err(error) if expired_session(&error) && std::env::var_os("SE_SESSION").is_some() => {
                 self.client = None;
-                let (endpoint, mut options, _) =
-                    discover_endpoint(self.home.clone(), None, started, None)?;
-                let mut client = crate::ipc::SessionForwarder::connect_renewed(
+                let DiscoveredEndpoint {
+                    endpoint,
+                    mut options,
+                    ..
+                } = discover_endpoint(self.home.clone(), None, started, None)
+                    .map_err(|e| policy.map_pre_reply(e))?;
+                let mut client = crate::ipc::session::SessionForwarder::connect_renewed(
                     &endpoint, secret, &options, false,
-                )?;
+                )
+                .map_err(|e| policy.map_pre_reply(e))?;
                 options.timeout = crate::ipc::mcp_timeout(&operation);
-                charge_elapsed(&mut options, started)?;
-                let output = client.forward(secret, operation, &options)?;
+                charge_elapsed(&mut options, started).map_err(|e| policy.map_pre_reply(e))?;
+                let output = client.forward(secret, operation, &options, policy)?;
                 self.client = Some(client);
                 output
             }
@@ -253,67 +297,91 @@ impl Backend {
         project: Option<&ProjectId>,
         operation: AnyOp,
         started: Instant,
+        started_host: &mut bool,
     ) -> Result<se_core::ops::AnyOutput> {
         self.client = None;
-        self.ensure_guest(started)?;
-        let missing = || invalid_capability("host did not issue a replacement guest ticket");
+        self.guest_started_host = false;
+        self.ensure_guest(started, started_host)?;
+        let policy = crate::ipc::PreReplyPolicy::from_autostart(*started_host);
+        let missing = || {
+            policy.map_pre_reply(invalid_capability(
+                "host did not issue a replacement guest ticket",
+            ))
+        };
         let client = self.client.as_mut().ok_or_else(missing)?;
         let ticket = client.guest_ticket().ok_or_else(missing)?;
         if Some(&ticket.project) != project {
-            return Err(invalid_capability(
+            return Err(policy.map_pre_reply(invalid_capability(
                 "the registered project changed during reconnect",
-            ));
+            )));
         }
         let replacement = Arc::clone(&ticket.secret);
         let mut options = crate::route::execute::options();
-        charge_elapsed(&mut options, started)?;
-        client.forward(&replacement, operation, &options)
+        charge_elapsed(&mut options, started).map_err(|e| policy.map_pre_reply(e))?;
+        client.forward(&replacement, operation, &options, policy)
     }
 
-    fn ensure_guest(&mut self, started: Instant) -> Result<()> {
+    fn ensure_guest(&mut self, started: Instant, started_host: &mut bool) -> Result<()> {
         self.client.take_if(|client| client.is_consumed());
         if self
             .client
             .as_ref()
-            .and_then(crate::ipc::SessionForwarder::guest_ticket)
+            .and_then(crate::ipc::session::SessionForwarder::guest_ticket)
             .is_some()
         {
             return Ok(());
         }
         let op = AnyOp::ProjectStatus(ProjectStatus::default());
-        self.client = Some(super::connect::session(|limit| {
-            let (endpoint, options, cwd) =
-                discover_endpoint(self.home.clone(), Some(&op), started, limit)?;
+        let connected = super::connect::session(|limit| {
+            let discovered = discover_endpoint(self.home.clone(), Some(&op), started, limit)?;
+            *started_host |= discovered.started_host;
             let cwd = se_types::NativePath::from_local(
-                cwd.ok_or_else(|| invalid_capability("missing working directory"))?,
+                discovered
+                    .cwd
+                    .ok_or_else(|| invalid_capability("missing working directory"))?,
             )?;
-            crate::ipc::SessionForwarder::connect_guest(&endpoint, cwd, &options, !self.warmed)
-        })?);
+            crate::ipc::session::SessionForwarder::connect_guest(
+                &discovered.endpoint,
+                cwd,
+                &discovered.options,
+                !self.warmed,
+            )
+        });
+        let connected = connected.map_err(|e| {
+            crate::ipc::PreReplyPolicy::from_autostart(*started_host).map_pre_reply(e)
+        })?;
+        self.client = Some(connected);
         self.warmed = true;
         Ok(())
     }
+}
+struct DiscoveredEndpoint {
+    endpoint: se_host::EndpointRecord,
+    options: ClientOptions,
+    cwd: Option<PathBuf>,
+    started_host: bool,
 }
 fn discover_endpoint(
     home: Option<PathBuf>,
     autostart: Option<&AnyOp>,
     started: Instant,
     limit: Option<&Deadline>,
-) -> Result<(se_host::EndpointRecord, ClientOptions, Option<PathBuf>)> {
+) -> Result<DiscoveredEndpoint> {
     let mut options = crate::route::execute::options();
     charge_elapsed(&mut options, started)?;
     if let Some(limit) = limit {
         options.timeout = options.timeout.min(limit.remaining()?);
     }
     let bound = Deadline::from_options(&options)?;
-    let (home, endpoint, cwd) = if let Some(operation) = autostart {
+    let (home, endpoint, cwd, started_host) = if let Some(operation) = autostart {
         let cx = crate::bootstrap::Bootstrap::resolve(home, None, false, true, operation)?;
         let files =
             crate::route::files::Files::open(&cx.home).map_err(|error| store_error(&error))?;
-        let endpoint = crate::route::autostart::endpoint(&cx, &files, &bound, &mut |message| {
+        let host = crate::route::autostart::endpoint_status(&cx, &files, &bound, &mut |message| {
             use std::io::Write;
             writeln!(std::io::stderr().lock(), "{message}")
         })?;
-        (cx.home, endpoint, Some(cx.cwd))
+        (cx.home, host.endpoint, Some(cx.cwd), host.started)
     } else {
         let home = crate::bootstrap::state_home(home)?;
         let files = crate::route::files::Files::open(&home).map_err(|error| store_error(&error))?;
@@ -322,13 +390,23 @@ fn discover_endpoint(
             "live runtime endpoint",
             "Launch this agent through StateEngine or run se up in this data home; MCP never writes directly or uses owner authority.",
         )?;
-        (home, endpoint, None)
+        (home, endpoint, None, false)
     };
-    crate::ipc::restore_host_image(&home, &endpoint, &bound)
-        .map_err(|error| scope::unreadable("protected executable cache", &error.to_string()))?;
-    options.timeout = bound.remaining()?;
+    let policy = crate::ipc::PreReplyPolicy::from_autostart(started_host);
+    crate::ipc::restore_host_image(&home, &endpoint, &bound).map_err(|error| {
+        policy.map_pre_reply(scope::unreadable(
+            "protected executable cache",
+            &error.to_string(),
+        ))
+    })?;
+    options.timeout = bound.remaining().map_err(|e| policy.map_pre_reply(e))?;
     options.expected_generation = Some(endpoint.generation);
-    Ok((endpoint, options, cwd))
+    Ok(DiscoveredEndpoint {
+        endpoint,
+        options,
+        cwd,
+        started_host,
+    })
 }
 fn expired_session(error: &se_types::SeError) -> bool {
     matches!(error.body.detail(), se_types::Detail::CapabilityInvalid(detail)
@@ -410,7 +488,11 @@ impl se_host::McpBackend for Backend {
         let facts = pin.and_then(|(home, secret)| {
             let secret = secret
                 .ok_or_else(|| invalid_capability("the launched session handle disappeared"))?;
-            crate::route::admit::seat_initialization(&home, &secret, config.as_ref().ok())
+            crate::route::setup::uncommitted(crate::route::admit::seat_initialization(
+                &home,
+                &secret,
+                config.as_ref().ok(),
+            ))
         });
         let mut init = facts.unwrap_or_else(|error| se_mcp::Initialization {
             atlas: false,
@@ -431,8 +513,19 @@ impl se_host::McpBackend for Backend {
     async fn bound_principal(&mut self, capability: Arc<Secret>) -> Result<McpPrincipal> {
         Backend::principal(self, &capability)
     }
+    fn request_started_host(&self) -> bool {
+        self.guest_started_host
+    }
+    fn clear_request_started_host(&mut self) {
+        self.guest_started_host = false;
+    }
     async fn atlas_available(&mut self, capability: Arc<Secret>) -> Result<bool> {
-        let status = self.call_once(&capability, AnyOp::ProjectStatus(ProjectStatus::default()));
+        let mut started_host = std::mem::take(&mut self.guest_started_host);
+        let status = self.call_once(
+            &capability,
+            AnyOp::ProjectStatus(ProjectStatus::default()),
+            &mut started_host,
+        );
         atlas_after_status(status, self.home.clone())
     }
     async fn call(

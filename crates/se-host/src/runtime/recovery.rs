@@ -47,16 +47,18 @@ pub fn route_endpoint_within(
             "the selected Unix socket address",
         ));
     }
-    let files = NativeStateFiles::open(directory).map_err(native_error)?;
+    let files = NativeStateFiles::open(directory)
+        .map_err(|error| native_error(error).with_committed(ErrorCommitted::No))?;
     let lock_path = directory.join("runtime.lock");
     let lock = files
         .readback(&lock_path)
-        .map_err(native_error)?
+        .map_err(|error| native_error(error).with_committed(ErrorCommitted::No))?
         .ok_or_else(|| {
             se_core::scope::unreadable(
                 "runtime lock",
                 "missing protected runtime.lock; run se init",
             )
+            .with_committed(ErrorCommitted::No)
         })?;
     let deadline = Instant::now() + wait;
     let mut pause = Duration::from_millis(2);
@@ -91,6 +93,7 @@ pub fn route_endpoint_within(
                     "exclusive runtime lease",
                     &error.to_string(),
                 )
+                .with_committed(ErrorCommitted::No)
                 .with_cause(error));
             }
         }

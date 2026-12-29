@@ -198,11 +198,12 @@ fn observe(
     cx: &crate::bootstrap::Bootstrap,
 ) -> Result<(crate::route::files::Files, crate::route::admit::Caller)> {
     let crate::route::setup::Setup::Present((files, (reader, mut phase))) =
-        crate::route::setup::inspect_phase(&cx.home, None)?
+        crate::route::setup::uncommitted(crate::route::setup::inspect_phase(&cx.home, None))?
     else {
         return Err(crate::route::setup::required(cx));
     };
-    let caller = crate::route::admit::observe(cx, &mut phase, &files)?;
+    let caller =
+        crate::route::setup::uncommitted(crate::route::admit::observe(cx, &mut phase, &files))?;
     phase.close().map_err(|e| store_error(&e))?;
     drop(reader);
     Ok((files, caller))
@@ -470,11 +471,12 @@ pub(crate) fn resolve_optional_project(
         return crate::route::select::resolve_project_selector(&cx.home, selector).map(Some);
     }
     let crate::route::setup::Setup::Present((files, (reader, mut phase))) =
-        crate::route::setup::inspect_phase(&cx.home, None)?
+        crate::route::setup::uncommitted(crate::route::setup::inspect_phase(&cx.home, None))?
     else {
         return Ok(None);
     };
-    let mut caller = crate::route::admit::observe(cx, &mut phase, &files)?;
+    let mut caller =
+        crate::route::setup::uncommitted(crate::route::admit::observe(cx, &mut phase, &files))?;
     let mut snap = phase
         .into_snapshot(se_core::admission::read_scope(&caller.admission))
         .map_err(|e| store_error(&e))?;

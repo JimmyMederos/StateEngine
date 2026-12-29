@@ -4,7 +4,9 @@ use crate::client::ClientOptions;
 use se_types::{Result, SeError};
 use std::time::{Duration, Instant};
 
+mod control;
 mod follow;
+pub use control::StopRequest;
 
 const COLD_HELLO_ATTEMPTS: usize = 3;
 const COLD_HELLO_PAUSE: Duration = Duration::from_millis(50);
@@ -53,13 +55,6 @@ impl ClientCredential {
             }
         })
     }
-}
-/// One `se.runtime.stop/v1` request before the channel binds it to this peer.
-pub struct StopRequest {
-    pub key: se_types::IdempotencyKey,
-    pub deadline_at: se_types::UnixMicros,
-    /// Refuse, naming each one, while anything is live in the host.
-    pub if_idle: bool,
 }
 /// Observable transport progress for keyed callers. A validated error reply is
 /// authoritative too; only a post-send failure without a reply is uncertain.
@@ -295,11 +290,19 @@ impl crate::client::BlockingIpcClient {
                         attempt,
                         started.elapsed(),
                         warmup_budget,
-                    ));
+                    )
+                    .with_committed(se_types::ErrorCommitted::No));
                 }
             }
         }
     }
+    /// Authenticate an IPC channel before any operation envelope is sent.
+    ///
+    /// Pre-`ClientHello` failures always report `committed: "no"`. After
+    /// `ClientHello` is transmitted, `ExternalClaim` handshakes may open a
+    /// pending claim on the host, so post-send failures on `ExternalClaim` keep
+    /// their original commit classification (`Unknown` on transport loss or the
+    /// host's authoritative refusal envelope).
     fn connect_before(
         endpoint: &crate::EndpointRecord,
         credential: ClientCredential,
@@ -309,23 +312,26 @@ impl crate::client::BlockingIpcClient {
         client_capabilities: Option<Vec<String>>,
     ) -> Result<BlockingConnection> {
         use super::{auth, wire};
+        let pre_send = |error: SeError| error.with_committed(se_types::ErrorCommitted::No);
         // Start before the handshake: the server cannot begin its idle clock
         // earlier, even if this process is paused while receiving its reply.
         let last_activity = Instant::now();
-        budget.remaining()?;
+        budget.remaining().map_err(pre_send)?;
         if matches!(&credential, ClientCredential::Machine(_)) {
             // Cold local file I/O belongs to the caller's original request
             // budget, before a connection holds a server handshake slot. The
             // hello below reobserves native identity through the warmed cache.
             se_proc::native_ipc::observe_ipc_self_bounded(&budget.native_bound())
-                .map_err(native_error)?;
+                .map_err(native_error)
+                .map_err(pre_send)?;
         }
-        let proof_deadline = budget.stage(CLIENT_PEER_PROOF_TIMEOUT)?;
-        let mut stream = native_connect(endpoint, &proof_deadline, false)?;
+        let proof_deadline = budget.stage(CLIENT_PEER_PROOF_TIMEOUT).map_err(pre_send)?;
+        let mut stream = native_connect(endpoint, &proof_deadline, false).map_err(pre_send)?;
         let bytes =
-            wire::read_payload_bounded(&mut stream, wire::MAX_ENDPOINT_BYTES, &proof_deadline)?;
-        let challenge = auth::decode_challenge(bytes.as_bytes(), endpoint)?;
-        let deadline = budget.stage(HELLO_TIMEOUT)?;
+            wire::read_payload_bounded(&mut stream, wire::MAX_ENDPOINT_BYTES, &proof_deadline)
+                .map_err(pre_send)?;
+        let challenge = auth::decode_challenge(bytes.as_bytes(), endpoint).map_err(pre_send)?;
+        let deadline = budget.stage(HELLO_TIMEOUT).map_err(pre_send)?;
         if challenge.version != se_types::API_VERSION {
             return Err(SeError::new(se_types::Detail::ApiVersionUnsupported(
                 se_types::details::ApiVersionUnsupported {
@@ -338,18 +344,21 @@ impl crate::client::BlockingIpcClient {
                 },
             )));
         }
+        let opens_pending_claim = matches!(&credential, ClientCredential::ExternalClaim(_));
         let authority = match &credential {
             ClientCredential::Machine(key) => {
                 let peer = se_proc::native_ipc::observe_ipc_self_bounded(&deadline.native_bound())
-                    .map_err(native_error)?;
-                let nonce = auth::fresh_nonce()?;
+                    .map_err(native_error)
+                    .map_err(pre_send)?;
+                let nonce = auth::fresh_nonce().map_err(pre_send)?;
                 let mac = auth::create_owner_mac(
                     key,
                     auth::ProofDomain::Owner,
                     &challenge,
                     &nonce,
                     &peer.binding(),
-                )?;
+                )
+                .map_err(pre_send)?;
                 crate::PresentedAuthority::OwnerProof { nonce, mac }
             }
             ClientCredential::Session(token) => {
@@ -380,11 +389,21 @@ impl crate::client::BlockingIpcClient {
             authority,
             client_capabilities: client_capabilities.clone(),
         };
-        deadline.remaining()?;
-        wire::write_frame_bounded(&mut stream, &auth::encode_client_hello(&sent)?, &deadline)?;
-        let bytes = wire::read_payload_bounded(&mut stream, wire::MAX_ENDPOINT_BYTES, &deadline)?;
-        let hello = auth::decode_server_hello(bytes.as_bytes(), &sent, &challenge)?;
-        deadline.remaining()?;
+        deadline.remaining().map_err(pre_send)?;
+        let encoded = auth::encode_client_hello(&sent).map_err(pre_send)?;
+        let post_hello = |error: SeError| {
+            if opens_pending_claim {
+                error
+            } else {
+                error.with_committed(se_types::ErrorCommitted::No)
+            }
+        };
+        wire::write_frame_bounded(&mut stream, &encoded, &deadline).map_err(post_hello)?;
+        let bytes = wire::read_payload_bounded(&mut stream, wire::MAX_ENDPOINT_BYTES, &deadline)
+            .map_err(post_hello)?;
+        let hello =
+            auth::decode_server_hello(bytes.as_bytes(), &sent, &challenge).map_err(post_hello)?;
+        deadline.remaining().map_err(post_hello)?;
         Ok(BlockingConnection {
             stream: Some(stream),
             hello,
@@ -396,130 +415,6 @@ impl crate::client::BlockingIpcClient {
             renew_needed: false,
             client_capabilities,
         })
-    }
-    /// Recover credentials only from a verified native host connection.
-    pub fn rebind(
-        endpoint: &crate::EndpointRecord,
-        options: &ClientOptions,
-        project_id: se_types::ProjectId,
-        agent_id: se_types::AgentId,
-        control_endpoint: String,
-    ) -> Result<super::rebind::RebindReply> {
-        use super::{auth, rebind, wire};
-        if options
-            .expected_generation
-            .is_some_and(|g| g != endpoint.generation)
-        {
-            return Err(SeError::invalid(
-                "rebind generation",
-                "the exact discovered runtime generation",
-            ));
-        }
-        let deadline = Deadline::from_options(options)?;
-        let proof = deadline.stage(CLIENT_PEER_PROOF_TIMEOUT)?;
-        let mut stream = native_connect(endpoint, &proof, false)?;
-        let bytes = wire::read_payload_bounded(&mut stream, wire::MAX_ENDPOINT_BYTES, &proof)?;
-        auth::decode_challenge(bytes.as_bytes(), endpoint)?;
-        let hello = deadline.stage(HELLO_TIMEOUT)?;
-        let request = rebind::RebindRequest {
-            project_id,
-            agent_id,
-            expected_epoch: endpoint.epoch.clone(),
-            generation: endpoint.generation,
-            control_endpoint,
-        };
-        wire::write_frame_bounded(&mut stream, &rebind::encode_request(&request)?, &hello)?;
-        let bytes = wire::read_payload_bounded(&mut stream, wire::MAX_ENDPOINT_BYTES, &deadline)?;
-        let reply = rebind::decode_reply(bytes.as_bytes())?;
-        if reply.project != request.project_id || reply.agent != request.agent_id {
-            return Err(SeError::invalid(
-                "rebind reply",
-                "the selected project and agent",
-            ));
-        }
-        Ok(reply)
-    }
-
-    /// This fixed control is usable across operation API versions. It never
-    /// retries, invents a new key, kills by PID, or equates endpoint loss to stop.
-    pub fn stop(
-        endpoint: &crate::EndpointRecord,
-        machine_key: &se_types::Secret,
-        key: se_types::IdempotencyKey,
-        deadline_at: se_types::UnixMicros,
-        options: &ClientOptions,
-    ) -> Result<super::endpoint::RuntimeStopReply> {
-        let request = StopRequest {
-            key,
-            deadline_at,
-            if_idle: false,
-        };
-        Self::request_stop(endpoint, machine_key, request, options)
-    }
-    /// Ask the host to stop, or with `if_idle` to refuse while anything is live.
-    pub fn request_stop(
-        endpoint: &crate::EndpointRecord,
-        machine_key: &se_types::Secret,
-        StopRequest {
-            key,
-            deadline_at,
-            if_idle,
-        }: StopRequest,
-        options: &ClientOptions,
-    ) -> Result<super::endpoint::RuntimeStopReply> {
-        use super::{auth, endpoint as codec, wire};
-        if options
-            .expected_generation
-            .is_some_and(|g| g != endpoint.generation)
-        {
-            return Err(SeError::invalid(
-                "stop generation",
-                "the exact expected discovered generation",
-            ));
-        }
-        // Stop waits for drain, including the clean-close backup of a large store.
-        let deadline = Deadline::from_lifecycle_options(options)?;
-        // Stop uses the same local-proof preparation as owner operation calls,
-        // including when the client executable has changed since host startup.
-        se_proc::native_ipc::observe_ipc_self_bounded(&deadline.native_bound())
-            .map_err(native_error)?;
-        let proof = deadline.stage(CLIENT_PEER_PROOF_TIMEOUT)?;
-        let mut stream = native_connect(endpoint, &proof, true)?;
-        let bytes = wire::read_payload_bounded(&mut stream, wire::MAX_ENDPOINT_BYTES, &proof)?;
-        let challenge = auth::decode_challenge(bytes.as_bytes(), endpoint)?;
-        let hello = deadline.stage(HELLO_TIMEOUT)?;
-        let peer = se_proc::native_ipc::observe_ipc_self_bounded(&hello.native_bound())
-            .map_err(native_error)?;
-        let nonce = auth::fresh_nonce()?;
-        let mac = auth::create_owner_mac(
-            machine_key,
-            auth::ProofDomain::RuntimeStop,
-            &challenge,
-            &nonce,
-            &peer.binding(),
-        )?;
-        let request = codec::RuntimeStopRequest {
-            expected_epoch: endpoint.epoch.clone(),
-            generation: endpoint.generation,
-            key,
-            deadline_at,
-            nonce,
-            mac,
-            if_idle,
-        };
-        let writing = deadline.stage(WRITE_TIMEOUT)?;
-        stream.set_bound(writing.native_bound());
-        wire::write_frame_bounded(&mut stream, &codec::encode_stop(&request)?, &writing)?;
-        stream.set_bound(deadline.native_bound());
-        let bytes =
-            wire::read_payload_bounded(&mut stream, wire::DEFAULT_REPLY_BYTES as usize, &deadline)?;
-        // A complete authenticated stop reply carries achieved facts even if
-        // decoding finishes after the clock or a concurrent cancellation.
-        codec::decode_stop_reply(
-            bytes.as_bytes(),
-            &request,
-            wire::DEFAULT_REPLY_BYTES as usize,
-        )
     }
 }
 impl BlockingConnection {

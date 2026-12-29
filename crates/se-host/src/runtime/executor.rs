@@ -10,7 +10,6 @@ use se_core::{
     dispatch::Kernel,
     ops::AnyOutput,
     ports::{CustodyPlan, Then},
-    store_error::store_error,
 };
 use se_store::{Admission, AtomicBatch, SqliteSnapshot};
 use se_types::{Read, Result, SeError};
@@ -25,6 +24,7 @@ pub(super) struct Planned {
     terminal: HumanTerminal,
     operation: &'static str,
     natural_key: Option<String>,
+    pub(super) read_only: bool,
 }
 /// The plan fields the commit arm consumes after the step is dispatched.
 struct CommitFields {
@@ -71,13 +71,18 @@ pub fn execute(
             Ok(result) => return result,
             Err(admitted) => admitted,
         };
+        let mut prior_write = false;
         if let Some(updated) =
             crate::harness_setup::delegate_prep::prepare_for_call(&context, &admitted, &deadline)
                 .await?
         {
-            admitted.kernel = admitted.kernel.with_configuration(updated)?;
+            prior_write |= updated.published;
+            admitted.kernel = admitted
+                .kernel
+                .with_configuration(updated.config)
+                .map_err(|error| guard_prior_write(prior_write, error))?;
         }
-        run(context, admitted, deadline).await
+        run_with_prior_write(context, admitted, deadline, prior_write).await
     }
 }
 
@@ -137,6 +142,15 @@ pub(crate) async fn run(
     admitted: HostedCall,
     deadline: Deadline,
 ) -> Result<ExecutedCall> {
+    run_with_prior_write(context, admitted, deadline, false).await
+}
+
+async fn run_with_prior_write(
+    context: ExecutionContext,
+    admitted: HostedCall,
+    deadline: Deadline,
+    prior_write: bool,
+) -> Result<ExecutedCall> {
     #[cfg(feature = "remote")]
     let mut admitted = admitted;
     #[cfg(feature = "remote")]
@@ -151,7 +165,7 @@ pub(crate) async fn run(
             _ => (),
         }
     }
-    run_saved(context, admitted, deadline).await
+    Box::pin(complete(context, admitted, deadline, prior_write)).await
 }
 
 /// [`run`] on what this host has saved, without asking a remote for return
@@ -161,13 +175,14 @@ pub(super) fn run_saved(
     admitted: HostedCall,
     deadline: Deadline,
 ) -> Pin<Box<dyn Future<Output = Result<ExecutedCall>> + Send>> {
-    Box::pin(complete(context, admitted, deadline))
+    Box::pin(complete(context, admitted, deadline, false))
 }
 
 async fn complete(
     context: ExecutionContext,
     admitted: HostedCall,
     deadline: Deadline,
+    mut prior_write: bool,
 ) -> Result<ExecutedCall> {
     if matches!(
         admitted.input.as_op(),
@@ -178,7 +193,7 @@ async fn complete(
         )
     ) && let se_store::Scope::Project(project) = &admitted.admission.scope
     {
-        crate::external::lifecycle::reconcile_expired_on_execution(
+        let reconciled = crate::external::lifecycle::reconcile_expired_on_execution(
             &context,
             &context.owner,
             Some(project),
@@ -186,6 +201,7 @@ async fn complete(
             &deadline,
         )
         .await?;
+        prior_write |= reconciled.had_work;
     }
     // Before the store is read: an index that is only just starting gets a
     // moment to become readable, and nothing is held meanwhile.
@@ -200,32 +216,52 @@ async fn complete(
     let plan_deadline = deadline.clone();
     let long_read = super::long_read::is_long(&admitted.input);
     // Dropped with this future when the caller leaves, which ends the read.
-    let turn = super::long_read::turn(&context.blocking, long_read, &deadline).await?;
+    let turn = super::long_read::turn(&context.blocking, long_read, &deadline)
+        .await
+        .map_err(|error| {
+            if prior_write {
+                guard_prior_write(true, error)
+            } else {
+                error.with_committed(se_types::ErrorCommitted::No)
+            }
+        })?;
     let (_waiting, turn) = turn.unzip();
     let turn = (turn, deadline.at());
     let (prepared, planning) =
         timings::blocking(&context.blocking, Mode::Finite, &deadline, move || {
             let planner = super::planning::Planner::new(&planning_context);
-            let phase = checked_pooled_phase(&reader, generation)?;
+            let phase = checked_pooled_phase(&reader, generation).map_err(|error| {
+                if prior_write {
+                    guard_prior_write(true, error)
+                } else {
+                    error.with_committed(se_types::ErrorCommitted::No)
+                }
+            })?;
             super::long_read::run(turn, || planner.prepare(phase, admitted, plan_deadline))
         })
-        .await?;
+        .await
+        .map_err(|error| guard_prior_write(prior_write, error))?;
     prepared
-        .execute(
+        .execute_with_prior_write(
             context,
             se_core::ops::HostPhaseTimings {
                 planning: Some(planning),
                 ..Default::default()
             },
+            prior_write,
         )
         .await
+        .map_err(|error| guard_prior_write(prior_write, error))
 }
+
+use crate::guard_prior_write;
 
 pub(super) async fn finish(
     context: ExecutionContext,
     planned: Planned,
     deadline: Deadline,
     host_phases: se_core::ops::HostPhaseTimings,
+    prior_write: bool,
 ) -> Result<ExecutedCall> {
     let Planned {
         step,
@@ -235,10 +271,11 @@ pub(super) async fn finish(
         terminal,
         operation,
         natural_key,
+        read_only,
     } = planned;
     match step {
         OpStep::Complete(output) => {
-            finish_complete(
+            let result = finish_complete(
                 context,
                 admission,
                 output,
@@ -246,7 +283,12 @@ pub(super) async fn finish(
                 deadline,
                 host_phases,
             )
-            .await
+            .await;
+            if !prior_write && read_only {
+                result.map_err(|error| error.with_committed(se_types::ErrorCommitted::No))
+            } else {
+                result
+            }
         }
         OpStep::Commit { batch, then } => {
             finish_commit(
@@ -341,6 +383,7 @@ async fn finish_complete(
         output,
         write_timings: None,
         committed: None,
+        reply_committed: None,
         capture_commits: Vec::new(),
         capture_keys: Vec::new(),
     })
@@ -441,6 +484,7 @@ async fn finish_commit(
         output,
         write_timings,
         committed: Some(committed),
+        reply_committed: None,
         capture_commits: Vec::new(),
         capture_keys: Vec::new(),
     })
@@ -461,6 +505,7 @@ async fn finish_import(
             .await?,
         write_timings: None,
         committed: None,
+        reply_committed: None,
         capture_commits: Vec::new(),
         capture_keys: Vec::new(),
     })
@@ -483,6 +528,7 @@ async fn finish_init(
         output,
         write_timings: None,
         committed,
+        reply_committed: None,
         capture_commits: Vec::new(),
         capture_keys: Vec::new(),
     })
@@ -495,11 +541,17 @@ async fn finish_forget(
     deadline: Deadline,
     host_phases: se_core::ops::HostPhaseTimings,
 ) -> Result<ExecutedCall> {
+    let (output, erased) = super::forget::execute(context, input, admission, &deadline).await?;
     Ok(ExecutedCall {
         host_phases,
-        output: super::forget::execute(context, input, admission, &deadline).await?,
+        output,
         write_timings: None,
         committed: None,
+        reply_committed: Some(if erased {
+            se_types::ErrorCommitted::Yes
+        } else {
+            se_types::ErrorCommitted::No
+        }),
         capture_commits: Vec::new(),
         capture_keys: Vec::new(),
     })
@@ -524,6 +576,7 @@ async fn finish_custody(
                 output,
                 write_timings: None,
                 committed: None,
+                reply_committed: None,
                 capture_commits: Vec::new(),
                 capture_keys: Vec::new(),
             })
@@ -553,9 +606,12 @@ pub(super) fn plan(
         )),
         _ => None,
     };
-    let operation = match &call.input {
-        HostedInput::Operation(operation) => operation.meta().name,
-        HostedInput::Capture(_) => "hook.claude",
+    let (operation, read_only) = match &call.input {
+        HostedInput::Operation(operation) => (
+            operation.meta().name,
+            operation.meta().effect == se_core::registry::Effect::Read,
+        ),
+        HostedInput::Capture(_) => ("hook.claude", false),
     };
     let HostedCall {
         remote_credential: _,
@@ -598,6 +654,7 @@ pub(super) fn plan(
         terminal,
         operation,
         natural_key,
+        read_only,
     })
 }
 /// Plan a trusted operation against the planning snapshot.
@@ -690,104 +747,11 @@ fn plan_capture(
     )
 }
 pub(crate) use super::close_read;
-
-/// The caller may transfer the same pin to a snapshot only after a successful check.
-pub(crate) fn check_phase<T>(
-    mut phase: se_store::ReadPhase,
-    check: impl FnOnce(&mut se_store::ReadPhase) -> Result<T>,
-) -> Result<(se_store::ReadPhase, T)> {
-    match check(&mut phase) {
-        Ok(value) => Ok((phase, value)),
-        Err(error) => close_read(Err(error), phase.close()),
-    }
-}
-
-pub(crate) fn with_phase<T>(
-    mut phase: se_store::ReadPhase,
-    read: impl FnOnce(&mut se_store::ReadPhase) -> Result<T>,
-) -> Result<T> {
-    close_read(read(&mut phase), phase.close())
-}
-
-impl AdmissionContext {
-    pub(crate) fn admission_phase(&self) -> Result<se_store::ReadPhase> {
-        let phase = self.open_phase()?;
-        check_phase(phase, |pin| self.check_generation(pin)).map(|(pin, ())| pin)
-    }
-
-    pub(crate) fn with_read_phase<T>(
-        &self,
-        read: impl FnOnce(&mut se_store::ReadPhase) -> Result<T>,
-    ) -> Result<T> {
-        with_phase(self.admission_phase()?, read)
-    }
-}
-
-impl ExecutionContext {
-    pub(crate) fn read_snapshot<T>(
-        &self,
-        admission: &Admission,
-        read: impl FnOnce(&mut SqliteSnapshot) -> Result<T>,
-    ) -> Result<T> {
-        super::with_snapshot(
-            checked_pooled_phase(&self.reads, self.generation)?,
-            read_scope(admission),
-            read,
-        )
-    }
-}
-
 #[cfg(feature = "listener")]
-pub(crate) fn check_generation(
-    reader: &se_store::SqliteReader,
-    expected: se_types::Generation,
-) -> Result<()> {
-    let phase = checked_phase(reader, expected)?;
-    close_read(Ok(()), phase.close())
-}
-#[cfg(any(test, feature = "grapt", feature = "listener"))]
-pub(super) fn checked_phase(
-    reader: &se_store::SqliteReader,
-    expected: se_types::Generation,
-) -> Result<se_store::ReadPhase> {
-    let phase = reader.read_phase().map_err(|error| store_error(&error))?;
-    generation_phase(phase, expected)
-}
-pub(crate) fn checked_pooled_phase(
-    reader: &se_store::ReadPhasePool,
-    expected: se_types::Generation,
-) -> Result<se_store::ReadPhase> {
-    let phase = reader.read_phase().map_err(|error| store_error(&error))?;
-    generation_phase(phase, expected)
-}
-fn generation_phase(
-    phase: se_store::ReadPhase,
-    expected: se_types::Generation,
-) -> Result<se_store::ReadPhase> {
-    check_phase(phase, |phase| {
-        phase
-            .runtime_owner()
-            .map_err(|error| store_error(&error))
-            .and_then(|owner| match owner {
-                Read::Present { value } if value.generation == expected => Ok(()),
-                Read::Present { .. } => Err(SeError::invalid(
-                    "execution generation",
-                    "the same committed runtime owner generation",
-                )),
-                Read::Absent { checked } => Err(se_core::scope::unreadable(
-                    "execution generation",
-                    &format!("runtime owner absent: {checked}"),
-                )),
-                Read::Unreadable { source, reason, .. } => {
-                    Err(se_core::scope::unreadable(&source, &reason))
-                }
-                Read::Unknown { what } => {
-                    Err(se_core::scope::unreadable("execution generation", &what))
-                }
-            })
-    })
-    .map(|(phase, ())| phase)
-}
+pub(crate) use super::planning::check_generation;
+#[cfg(any(test, feature = "grapt"))]
+pub(super) use super::planning::checked_phase;
+pub(crate) use super::planning::{check_phase, checked_pooled_phase, with_phase};
 
 #[cfg(test)]
 #[path = "read_phase_tests.rs"]

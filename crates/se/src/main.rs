@@ -148,9 +148,11 @@ pub fn run(
 
 /// Complete and check an operation's input before any state is read.
 fn prepare_operation(operation: &mut AnyOp) -> se_types::Result<()> {
-    built_in(operation)?;
-    operation.resolve_stdin(&mut bootstrap::text_input)?;
-    operation.validate()
+    route::setup::uncommitted((|| {
+        built_in(operation)?;
+        operation.resolve_stdin(&mut bootstrap::text_input)?;
+        operation.validate()
+    })())
 }
 
 /// Remote structured stderr is reserved for keyed status/error records.
@@ -335,14 +337,17 @@ fn bootstrap_context(
         bootstrap::Bootstrap::resolve(home, project, no_color, json, operation)
     }) {
         Ok(context) => Ok(context),
-        Err(error) => Err(refuse(
-            &error,
-            operation,
-            hook_event,
-            common.json,
-            stdout,
-            stderr,
-        )),
+        Err(error) => {
+            let error = error.with_committed(se_types::ErrorCommitted::No);
+            Err(refuse(
+                &error,
+                operation,
+                hook_event,
+                common.json,
+                stdout,
+                stderr,
+            ))
+        }
     }
 }
 fn dispatch_operation(

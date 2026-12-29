@@ -194,14 +194,17 @@ pub(super) fn publish_bytes(
 /// `se config set delegation.KEY VALUE`: validate the whole edited file, then
 /// publish it under the home lease, or forward to the live host.
 pub(super) fn set_delegation(cx: &Bootstrap, input: DelegationSet) -> Result<AnyOutput> {
-    if cx.selections.act_as.is_some() {
-        se_core::external_seat::check_operation("config.delegation_set")?;
-    }
-    input.validate()?;
-    let path = home_bound_config_path(cx)?;
-    // Who agents may start is changed only by the verified owner outside every
-    // StateEngine-managed agent tree.
-    let observed_owner = authorize(cx, None, "config.set")?;
+    let (path, observed_owner) = setup::uncommitted((|| {
+        if cx.selections.act_as.is_some() {
+            se_core::external_seat::check_operation("config.delegation_set")?;
+        }
+        input.validate()?;
+        let path = home_bound_config_path(cx)?;
+        // Who agents may start is changed only by the verified owner outside every
+        // StateEngine-managed agent tree.
+        let observed_owner = authorize(cx, None, "config.set")?;
+        Ok((path, observed_owner))
+    })())?;
     let Some(lease) = try_exclusive_home(cx)? else {
         return forward_live(
             cx,
@@ -277,15 +280,14 @@ pub(super) fn forward_live(
             &options,
         );
     }
-    Err(
-        SeError::new(Detail::StateConflict(se_types::details::StateConflict {
+    Err(SeError::new(Detail::StateConflict(
+        se_types::details::StateConflict {
             subject: subject.into(),
             reason: "another setup or removal holds this home's lease".into(),
             next_step: format!("Wait for that operation to finish, then retry {command}"),
             stop_conflict: None,
-        }))
-        .with_committed(se_types::ErrorCommitted::No),
-    )
+        },
+    )))
 }
 
 pub(super) fn try_exclusive_home(cx: &Bootstrap) -> Result<Option<DirectLease>> {
@@ -324,34 +326,46 @@ fn home_bound_config_path(cx: &Bootstrap) -> Result<std::path::PathBuf> {
 /// policy: forward to the live host when one is running, otherwise read the
 /// home-bound configuration after owner authorization.
 pub(super) fn get_delegation(cx: &Bootstrap, input: se_core::ops::ConfigGet) -> Result<AnyOutput> {
-    home_bound_config_path(cx)?;
-    let observed_owner = authorize(cx, None, "config.get")?;
+    let observed_owner = setup::uncommitted((|| {
+        home_bound_config_path(cx)?;
+        authorize(cx, None, "config.get")
+    })())?;
     if let Some(output) =
         try_forward_live_read(cx, AnyOp::ConfigGet(input.clone()), &observed_owner)?
     {
         return Ok(output);
     }
-    se_core::ops::config_listing::get_delegation(
-        &cx.config.value,
-        Some(&cx.config.origin.label()),
-        input,
+    setup::uncommitted(
+        se_core::ops::config_listing::get_delegation(
+            &cx.config.value,
+            Some(&cx.config.origin.label()),
+            input,
+        )
+        .map(Into::into),
     )
-    .map(Into::into)
 }
 
 /// Answer `se config list` from the selected home's effective policy: forward
 /// to the live host when one is running, otherwise read the home-bound
 /// configuration after owner authorization.
 pub(super) fn list_config(cx: &Bootstrap, input: se_core::ops::ConfigList) -> Result<AnyOutput> {
-    home_bound_config_path(cx)?;
-    let observed_owner = authorize(cx, None, "config.list")?;
+    let observed_owner = setup::uncommitted((|| {
+        home_bound_config_path(cx)?;
+        authorize(cx, None, "config.list")
+    })())?;
     if let Some(output) =
         try_forward_live_read(cx, AnyOp::ConfigList(input.clone()), &observed_owner)?
     {
         return Ok(output);
     }
-    se_core::ops::config_listing::list(&cx.config.value, Some(&cx.config.origin.label()), input)
-        .map(Into::into)
+    setup::uncommitted(
+        se_core::ops::config_listing::list(
+            &cx.config.value,
+            Some(&cx.config.origin.label()),
+            input,
+        )
+        .map(Into::into),
+    )
 }
 
 fn try_forward_live_read(
@@ -359,29 +373,35 @@ fn try_forward_live_read(
     op: AnyOp,
     observed_owner: &owner::FileOwner,
 ) -> Result<Option<AnyOutput>> {
-    if matches!(
-        setup::inspect(&cx.home, receipt::timestamp(execute::now_us()?)?)?,
-        setup::Setup::Absent(_)
-    ) {
-        return Ok(None);
-    }
-    let files = Files::open(&cx.home).map_err(|e| store_error(&e))?;
-    match execute::endpoint(&files)? {
-        Read::Present { value: endpoint } => {
-            let credential = execute::credential(cx, &files)?;
-            let options = execute::forwarding_options(cx, &files, &endpoint)?;
-            crate::ipc::forward(
-                &endpoint,
-                credential,
-                op,
-                &CliSelections::default(),
-                Some(observed_owner.native_observation()),
-                &options,
-            )
-            .map(Some)
+    let prepared = setup::uncommitted((|| {
+        if matches!(
+            setup::inspect(&cx.home, receipt::timestamp(execute::now_us()?)?)?,
+            setup::Setup::Absent(_)
+        ) {
+            return Ok(None);
         }
-        Read::Absent { .. } => Ok(None),
-        Read::Unreadable { source, reason, .. } => Err(scope::unreadable(&source, &reason)),
-        Read::Unknown { what } => Err(scope::unreadable("runtime endpoint", &what)),
-    }
+        let files = Files::open(&cx.home).map_err(|e| store_error(&e))?;
+        match execute::endpoint(&files)? {
+            Read::Present { value: endpoint } => {
+                let credential = execute::credential(cx, &files)?;
+                let options = execute::forwarding_options(cx, &files, &endpoint)?;
+                Ok(Some((endpoint, credential, options)))
+            }
+            Read::Absent { .. } => Ok(None),
+            Read::Unreadable { source, reason, .. } => Err(scope::unreadable(&source, &reason)),
+            Read::Unknown { what } => Err(scope::unreadable("runtime endpoint", &what)),
+        }
+    })())?;
+    let Some((endpoint, credential, options)) = prepared else {
+        return Ok(None);
+    };
+    crate::ipc::forward(
+        &endpoint,
+        credential,
+        op,
+        &CliSelections::default(),
+        Some(observed_owner.native_observation()),
+        &options,
+    )
+    .map(Some)
 }

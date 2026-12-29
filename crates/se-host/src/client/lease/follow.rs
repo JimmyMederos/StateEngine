@@ -7,6 +7,7 @@ impl BlockingConnection {
         &mut self,
         call: crate::IpcEnvelope,
         options: &ClientOptions,
+        progress: &mut ExchangeProgress,
         mut consume: impl FnMut(crate::OperationOutput) -> Result<()>,
     ) -> Result<()> {
         let crate::IpcRequest::Operation(operation) = &call.request else {
@@ -31,9 +32,11 @@ impl BlockingConnection {
                 "an owner-authenticated message-list stream",
             ));
         }
-        let mut next = self.open_follow("mail follow", &call, options)?;
+        let mut next = self.open_follow("mail follow", &call, options, Some(progress))?;
         loop {
-            match next()? {
+            let result = next()?;
+            *progress = ExchangeProgress::ReplyReceived;
+            match result {
                 crate::IpcResult::Output(output) => consume(*output)?,
                 #[cfg(feature = "remote")]
                 crate::IpcResult::Bootstrap(_) => {
@@ -66,7 +69,7 @@ impl BlockingConnection {
                 "a stream matching this authenticated connection's API and generation",
             ));
         }
-        let mut next = self.open_follow("events.subscribe", &call, options)?;
+        let mut next = self.open_follow("events.subscribe", &call, options, None)?;
         loop {
             match next()? {
                 crate::IpcResult::Output(output) => {
@@ -110,6 +113,7 @@ impl BlockingConnection {
         subject: &str,
         call: &'a crate::IpcEnvelope,
         options: &'a ClientOptions,
+        progress: Option<&mut ExchangeProgress>,
     ) -> Result<impl FnMut() -> Result<crate::IpcResult> + use<'a>> {
         use crate::client::wire;
         let deadline = Deadline::from_options(options)?;
@@ -120,6 +124,9 @@ impl BlockingConnection {
             .ok_or_else(|| SeError::invalid(subject, "an open authenticated channel"))?;
         let writing = deadline.stage(WRITE_TIMEOUT)?;
         stream.set_bound(writing.native_bound());
+        if let Some(progress) = progress {
+            *progress = ExchangeProgress::SendAttempted;
+        }
         wire::write_frame_bounded(&mut stream, &frame, &writing)?;
         let limit = self.hello.maximum_reply_bytes.get() as usize;
         Ok(move || {

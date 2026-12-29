@@ -176,6 +176,12 @@ pub trait McpBackend {
     fn external_seat_approved(&self) -> bool {
         false
     }
+    /// Whether resolving this request's capability auto-started the host.
+    fn request_started_host(&self) -> bool {
+        false
+    }
+    /// Clear per-request host-autostart state when a request finishes.
+    fn clear_request_started_host(&mut self) {}
 }
 
 pub async fn dispatch(
@@ -183,9 +189,19 @@ pub async fn dispatch(
     capability: Option<Arc<Secret>>,
     backend: &mut impl McpBackend,
 ) -> McpReply {
-    match dispatch_inner(body, capability, backend).await {
+    let reply = match dispatch_inner(body, capability, backend).await {
         McpReply::Accepted => McpReply::Accepted,
         McpReply::Json(reply) => McpReply::Json(budgeted(reply, backend.response_limit())),
+    };
+    backend.clear_request_started_host();
+    reply
+}
+
+fn after_autostart(started_host: bool, error: SeError) -> SeError {
+    if started_host && error.committed() == se_types::ErrorCommitted::No {
+        error.with_committed(se_types::ErrorCommitted::Unknown)
+    } else {
+        error
     }
 }
 
@@ -466,6 +482,7 @@ async fn call(
     id: Value,
     params: &Value,
 ) -> Value {
+    let started_host = backend.request_started_host();
     let Some(name) = params.get("name").and_then(Value::as_str) else {
         return rpc_error(id, -32602, "tools/call requires a tool name");
     };
@@ -479,7 +496,7 @@ async fn call(
     let arguments = match arguments::bound(backend, Arc::clone(&capability), name, arguments).await
     {
         Ok(arguments) => arguments,
-        Err(error) => return resume::failure(id, &error),
+        Err(error) => return resume::failure(id, &after_autostart(started_host, error)),
     };
     let outcome = match se_core::ops::decode_tool(name, arguments) {
         Ok(mut operation) => {
@@ -539,7 +556,7 @@ async fn call(
                 (other, _) => other,
             }
         }
-        Err(error) => Err(error),
+        Err(error) => Err(after_autostart(started_host, error)),
     };
     let result = match outcome {
         Ok(output) => tool_result(&output, false),

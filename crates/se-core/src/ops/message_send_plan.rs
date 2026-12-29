@@ -377,11 +377,10 @@ pub(crate) fn send<R: Snapshot>(
             .map_err(|e| store_error(&e))?
         {
             Read::Present { value } => {
-                return Ok(OpStep::Complete(kernel.message_committed(
-                    MessageSendThen { request: key },
-                    value,
-                    cx,
-                )?));
+                return kernel
+                    .message_committed(MessageSendThen { request: key }, value, cx)
+                    .map(OpStep::Complete)
+                    .map_err(|error| error.with_committed(se_types::ErrorCommitted::Yes));
             }
             Read::Absent { .. } => {}
             other => {

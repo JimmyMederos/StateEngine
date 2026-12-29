@@ -37,7 +37,8 @@ pub fn retire_uncertain<S: MailSnapshot>(
         .map_err(|error| store_error(&error))?
     {
         Read::Present { value } => {
-            finish_retirement(cx, key, value)?;
+            finish_retirement(cx, key, value)
+                .map_err(|error| error.with_committed(se_types::ErrorCommitted::Yes))?;
             return Ok(OpStep::Complete(()));
         }
         Read::Absent { .. } => (),

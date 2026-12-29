@@ -146,8 +146,12 @@ fn admit(
     // removal. An initialized package-managed home cleans its runtime the same
     // way and names the package command as the final step.
     let managed = managed_package();
-    let route::setup::Setup::Present(reader) =
-        route::setup::inspect(&cx.home, receipt::timestamp(route::execute::now_us()?)?)?
+    let route::setup::Setup::Present(reader) = route::setup::uncommitted(route::setup::inspect(
+        &cx.home,
+        route::setup::uncommitted(receipt::timestamp(route::setup::uncommitted(
+            route::execute::now_us(),
+        )?))?,
+    ))?
     else {
         if let Some(managed) = managed {
             return Err(managed.refusal());

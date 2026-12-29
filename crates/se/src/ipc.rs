@@ -2,6 +2,8 @@
 //! is returned to the caller with its existing operation key; this layer retries nothing.
 use se_core::ops::{AnyOp, AnyOutput, CliSelections, client::CallBudget};
 pub use se_host::client::operation::{decode, operation, uncertain};
+#[path = "ipc/session.rs"]
+pub(crate) mod session;
 #[path = "ipc/watch.rs"]
 pub(crate) mod watch;
 use se_host::{
@@ -33,6 +35,63 @@ pub(crate) fn restore_host_image(
     )
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum PreReplyPolicy {
+    /// No local mutation has happened yet; pre-send/connect refusals keep `committed: no`.
+    Fresh,
+    /// This invocation auto-started the host before connecting; pre-reply/connect
+    /// failures must not claim `committed: no`, while authoritative host replies keep
+    /// their own commit classification.
+    AfterAutostart,
+}
+
+impl PreReplyPolicy {
+    pub(crate) fn from_autostart(started_host: bool) -> Self {
+        if started_host {
+            Self::AfterAutostart
+        } else {
+            Self::Fresh
+        }
+    }
+
+    pub(crate) fn map_pre_reply(self, error: SeError) -> SeError {
+        match self {
+            Self::Fresh => error,
+            Self::AfterAutostart => after_prior_mutation(error),
+        }
+    }
+
+    pub(crate) fn map_not_sent(self, error: SeError) -> SeError {
+        match self {
+            Self::Fresh => error.with_committed(se_types::ErrorCommitted::No),
+            Self::AfterAutostart => after_prior_mutation(error),
+        }
+    }
+}
+
+fn after_prior_mutation(error: SeError) -> SeError {
+    if error.committed() == se_types::ErrorCommitted::No {
+        error.with_committed(se_types::ErrorCommitted::Unknown)
+    } else {
+        error
+    }
+}
+
+struct ExchangePlan<'a> {
+    expected: &'a str,
+    budget: ExchangeBudget,
+    policy: PreReplyPolicy,
+}
+
+struct ConnectedExchange<'a> {
+    generation: se_types::Generation,
+    options: &'a ClientOptions,
+    budget: ExchangeBudget,
+    started: Instant,
+    keyed: Option<&'a (String, se_types::IdempotencyKey)>,
+    policy: PreReplyPolicy,
+}
+
 pub fn forward(
     endpoint: &EndpointRecord,
     credential: ClientCredential,
@@ -42,7 +101,35 @@ pub fn forward(
     options: &ClientOptions,
 ) -> Result<AnyOutput> {
     let presence = observation.map(OwnerPresence::from_observation);
-    forward_owned(endpoint, credential, op, selections, presence, options)
+    forward_owned_with_policy(
+        endpoint,
+        credential,
+        op,
+        selections,
+        presence,
+        options,
+        PreReplyPolicy::Fresh,
+    )
+}
+
+pub(crate) fn forward_after_autostart(
+    endpoint: &EndpointRecord,
+    credential: ClientCredential,
+    op: AnyOp,
+    selections: &CliSelections,
+    observation: Option<&se_proc::OwnerObservation>,
+    options: &ClientOptions,
+) -> Result<AnyOutput> {
+    let presence = observation.map(OwnerPresence::from_observation);
+    forward_owned_with_policy(
+        endpoint,
+        credential,
+        op,
+        selections,
+        presence,
+        options,
+        PreReplyPolicy::AfterAutostart,
+    )
 }
 
 /// The same request from values a thread can own.
@@ -60,13 +147,44 @@ pub fn forward_owned(
     presence: Option<OwnerPresence>,
     options: &ClientOptions,
 ) -> Result<AnyOutput> {
+    forward_owned_with_policy(
+        endpoint,
+        credential,
+        op,
+        selections,
+        presence,
+        options,
+        PreReplyPolicy::Fresh,
+    )
+}
+
+fn forward_owned_with_policy(
+    endpoint: &EndpointRecord,
+    credential: ClientCredential,
+    op: AnyOp,
+    selections: &CliSelections,
+    presence: Option<OwnerPresence>,
+    options: &ClientOptions,
+    policy: PreReplyPolicy,
+) -> Result<AnyOutput> {
     let budget = ExchangeBudget::for_operation(&op);
     let expected = op.meta().family.schema();
-    let mut call = operation(op, selections, endpoint.generation)?;
+    let mut call = operation(op, selections, endpoint.generation)
+        .map_err(|error| policy.map_pre_reply(error))?;
     if matches!(&credential, ClientCredential::Machine(_)) {
         call.presence = presence;
     }
-    exchange(endpoint, credential, call, &expected, options, budget)
+    exchange(
+        endpoint,
+        credential,
+        call,
+        options,
+        ExchangePlan {
+            expected: &expected,
+            budget,
+            policy,
+        },
+    )
 }
 
 /// As an MCP bridge's own seat; an Atlas question also says its `folder`.
@@ -103,32 +221,43 @@ fn one_shot_envelope(
 
 /// Hooks use their closed native request branch with no CLI scope metadata and
 /// no direct-write fallback. The caller retains its source's natural identity.
-pub fn forward_hook(
+pub(crate) fn forward_hook(
     endpoint: &EndpointRecord,
     credential: ClientCredential,
     hook: se_host::ClaudeHookInput,
     options: &ClientOptions,
+    policy: PreReplyPolicy,
 ) -> Result<AnyOutput> {
+    let expected = se_core::ops::HookClaude::META.family.schema();
     exchange(
         endpoint,
         credential,
         one_shot_envelope(endpoint.generation, None, IpcRequest::Hook(hook)),
-        &se_core::ops::HookClaude::META.family.schema(),
         options,
-        ExchangeBudget::Call,
+        ExchangePlan {
+            expected: &expected,
+            budget: ExchangeBudget::Call,
+            policy,
+        },
     )
 }
 fn exchange(
     endpoint: &EndpointRecord,
     credential: ClientCredential,
     call: IpcEnvelope,
-    expected: &str,
     options: &ClientOptions,
-    budget: ExchangeBudget,
+    plan: ExchangePlan<'_>,
 ) -> Result<AnyOutput> {
     let keyed = request_key(&call.request);
-    let output = exchange_output_bounded(endpoint, credential, call, options, budget)?;
-    decode(output, expected).map_err(|error| uncertain(keyed.as_ref(), error))
+    let output = exchange_output_bounded(
+        endpoint,
+        credential,
+        call,
+        options,
+        plan.budget,
+        plan.policy,
+    )?;
+    decode(output, plan.expected).map_err(|error| uncertain(keyed.as_ref(), error))
 }
 
 fn request_key(request: &IpcRequest) -> Option<(String, se_types::IdempotencyKey)> {
@@ -215,13 +344,23 @@ pub(crate) fn exchange_output(
     call: IpcEnvelope,
     options: &ClientOptions,
 ) -> Result<OperationOutput> {
+    exchange_output_with_policy(endpoint, credential, call, options, PreReplyPolicy::Fresh)
+}
+
+pub(crate) fn exchange_output_with_policy(
+    endpoint: &EndpointRecord,
+    credential: ClientCredential,
+    call: IpcEnvelope,
+    options: &ClientOptions,
+    policy: PreReplyPolicy,
+) -> Result<OperationOutput> {
     // A forget call carries the erasure bound its caller sized for the store.
     let budget = if se_host::client::lease::is_erasure(&call.request) {
         ExchangeBudget::Erasure
     } else {
         ExchangeBudget::Call
     };
-    exchange_output_bounded(endpoint, credential, call, options, budget)
+    exchange_output_bounded(endpoint, credential, call, options, budget, policy)
 }
 pub(crate) fn exchange_long_poll_output(
     endpoint: &EndpointRecord,
@@ -230,7 +369,14 @@ pub(crate) fn exchange_long_poll_output(
     options: &ClientOptions,
 ) -> Result<OperationOutput> {
     let budget = ExchangeBudget::LongPoll;
-    exchange_output_bounded(endpoint, credential, call, options, budget)
+    exchange_output_bounded(
+        endpoint,
+        credential,
+        call,
+        options,
+        budget,
+        PreReplyPolicy::Fresh,
+    )
 }
 fn exchange_output_bounded(
     endpoint: &EndpointRecord,
@@ -238,11 +384,12 @@ fn exchange_output_bounded(
     mut call: IpcEnvelope,
     options: &ClientOptions,
     budget: ExchangeBudget,
+    policy: PreReplyPolicy,
 ) -> Result<OperationOutput> {
     let keyed = request_key(&call.request);
     let started = Instant::now();
-    let limit =
-        NonZeroU32::new(DEFAULT_REPLY_BYTES).ok_or_else(|| invalid("nonzero reply budget"))?;
+    let limit = NonZeroU32::new(DEFAULT_REPLY_BYTES)
+        .ok_or_else(|| policy.map_pre_reply(invalid("nonzero reply budget")))?;
     let mut connection = BlockingIpcClient::connect_authenticated_preferring_capabilities(
         endpoint,
         credential,
@@ -252,7 +399,8 @@ fn exchange_output_bounded(
             se_host::CAPABILITY_IPC_CAPABILITIES.into(),
             se_host::CAPABILITY_ATLAS_ASK.into(),
         ],
-    )?;
+    )
+    .map_err(|error| policy.map_pre_reply(error))?;
     let host_supports_atlas_ask = connection
         .negotiated()
         .capabilities
@@ -266,15 +414,19 @@ fn exchange_output_bounded(
     {
         selections.remove("folder");
     }
-    ensure_host_supports_stop_if_idle(&connection, &call)?;
+    ensure_host_supports_stop_if_idle(&connection, &call)
+        .map_err(|error| policy.map_pre_reply(error))?;
     exchange_connected(
         &mut connection,
-        endpoint.generation,
         call,
-        options,
-        budget,
-        started,
-        keyed.as_ref(),
+        ConnectedExchange {
+            generation: endpoint.generation,
+            options,
+            budget,
+            started,
+            keyed: keyed.as_ref(),
+            policy,
+        },
     )
 }
 fn ensure_host_supports_stop_if_idle(
@@ -311,40 +463,41 @@ fn ensure_host_supports_stop_if_idle(
 
 fn exchange_connected(
     connection: &mut se_host::client::BlockingConnection,
-    generation: se_types::Generation,
     call: IpcEnvelope,
-    options: &ClientOptions,
-    budget: ExchangeBudget,
-    started: Instant,
-    keyed: Option<&(String, se_types::IdempotencyKey)>,
+    cx: ConnectedExchange<'_>,
 ) -> Result<OperationOutput> {
     // Authentication and exchange consume one caller budget after any separate
     // runtime bootstrap. A new connection never renews that request budget.
-    let remaining = budget
-        .timeout(options.timeout)
-        .checked_sub(started.elapsed())
+    let remaining = cx
+        .budget
+        .timeout(cx.options.timeout)
+        .checked_sub(cx.started.elapsed())
         .filter(|remaining| !remaining.is_zero())
         .ok_or_else(|| {
-            SeError::new(Detail::DeadlineExceeded(details::DeadlineExceeded {
-                op: call_operation(&call).into(),
-                deadline_ms: options.timeout.as_millis().min(u128::from(u64::MAX)) as u64,
-            }))
+            cx.policy
+                .map_not_sent(SeError::new(Detail::DeadlineExceeded(
+                    details::DeadlineExceeded {
+                        op: call_operation(&call).into(),
+                        deadline_ms: cx.options.timeout.as_millis().min(u128::from(u64::MAX))
+                            as u64,
+                    },
+                )))
         })?;
     let exchange_options = ClientOptions {
-        expected_generation: Some(generation),
+        expected_generation: Some(cx.generation),
         timeout: remaining,
-        cancelled: options.cancelled.clone(),
+        cancelled: cx.options.cancelled.clone(),
     };
     let mut progress = ExchangeProgress::NotSent;
-    let reply = budget.exchange(connection, call, &exchange_options, &mut progress);
-    let output = reply.map_err(|error| {
-        if progress == ExchangeProgress::SendAttempted {
-            uncertain(keyed, error)
-        } else {
-            // Definitely unsent and authoritative error replies keep their
-            // original classes, including confirmed-but-unreadable commits.
-            error
-        }
+    let reply = cx
+        .budget
+        .exchange(connection, call, &exchange_options, &mut progress);
+    let output = reply.map_err(|error| match progress {
+        ExchangeProgress::SendAttempted => uncertain(cx.keyed, error),
+        ExchangeProgress::NotSent => cx.policy.map_not_sent(error),
+        // Authoritative error replies keep their original classes and commit
+        // classification, including confirmed-but-unreadable commits.
+        ExchangeProgress::ReplyReceived => error,
     })?;
     Ok(output)
 }
@@ -356,12 +509,15 @@ pub(crate) fn forward_owner(
     input: se_host::remote::OwnerInput,
     observation: &se_proc::OwnerObservation,
     options: &ClientOptions,
+    policy: PreReplyPolicy,
 ) -> Result<se_host::remote::OwnerOutput> {
-    input.validate()?;
+    input
+        .validate()
+        .map_err(|error| policy.map_pre_reply(error))?;
     if !matches!(&credential, ClientCredential::Machine(_)) {
-        return Err(invalid(
+        return Err(policy.map_pre_reply(invalid(
             "native human machine admission for remote authority control",
-        ));
+        )));
     }
     let key = input
         .key()
@@ -372,8 +528,8 @@ pub(crate) fn forward_owner(
         IpcRequest::RemoteOwner(Box::new(input)),
     );
     let started = Instant::now();
-    let limit =
-        NonZeroU32::new(DEFAULT_REPLY_BYTES).ok_or_else(|| invalid("nonzero reply budget"))?;
+    let limit = NonZeroU32::new(DEFAULT_REPLY_BYTES)
+        .ok_or_else(|| policy.map_pre_reply(invalid("nonzero reply budget")))?;
     let mut connection = BlockingIpcClient::connect_authenticated_preferring_capabilities(
         endpoint,
         credential,
@@ -383,16 +539,19 @@ pub(crate) fn forward_owner(
             se_host::CAPABILITY_IPC_CAPABILITIES.into(),
             se_host::CAPABILITY_REMOTE_PREPARED_IMAGE.into(),
         ],
-    )?;
+    )
+    .map_err(|error| policy.map_pre_reply(error))?;
     let remaining = ExchangeBudget::Call
         .timeout(options.timeout)
         .checked_sub(started.elapsed())
         .filter(|remaining| !remaining.is_zero())
         .ok_or_else(|| {
-            SeError::new(Detail::DeadlineExceeded(details::DeadlineExceeded {
-                op: call_operation(&call).into(),
-                deadline_ms: options.timeout.as_millis().min(u128::from(u64::MAX)) as u64,
-            }))
+            policy.map_not_sent(SeError::new(Detail::DeadlineExceeded(
+                details::DeadlineExceeded {
+                    op: call_operation(&call).into(),
+                    deadline_ms: options.timeout.as_millis().min(u128::from(u64::MAX)) as u64,
+                },
+            )))
         })?;
     let exchange_options = ClientOptions {
         expected_generation: Some(endpoint.generation),
@@ -402,12 +561,10 @@ pub(crate) fn forward_owner(
     let mut progress = ExchangeProgress::NotSent;
     let output = connection
         .exchange_remote_owner_with_progress(call, &exchange_options, &mut progress)
-        .map_err(|error| {
-            if progress == ExchangeProgress::SendAttempted {
-                uncertain(key.as_ref(), error)
-            } else {
-                error
-            }
+        .map_err(|error| match progress {
+            ExchangeProgress::SendAttempted => uncertain(key.as_ref(), error),
+            ExchangeProgress::NotSent => policy.map_not_sent(error),
+            ExchangeProgress::ReplyReceived => error,
         })?;
     if let se_host::remote::OwnerOutput::Plain(plain) = &output
         && plain.schema != "stateengine.remote-control/v1"
@@ -433,179 +590,6 @@ fn call_operation(call: &IpcEnvelope) -> &str {
 }
 fn invalid(expected: &str) -> SeError {
     SeError::invalid("CLI IPC", expected)
-}
-
-/// A session-only client with one outstanding request and a pinned host epoch.
-/// Every call sends its capability again; the host rechecks revocation and scope.
-/// Incomplete exchanges consume the native channel and never trigger a retry.
-pub struct SessionForwarder {
-    connection: se_host::client::BlockingConnection,
-    request_id: u64,
-    source_hash: Option<[u8; 32]>,
-}
-impl SessionForwarder {
-    fn open(
-        endpoint: &EndpointRecord,
-        credential: ClientCredential,
-        options: &ClientOptions,
-        cold: bool,
-    ) -> Result<Self> {
-        // The forwarder carries replies for one MCP stdio frame, so it takes
-        // the whole frame budget its consumer reports as `response_limit`.
-        let frame = u32::try_from(se_host::client::wire::MAX_FRAME_BYTES)
-            .map_err(|_| invalid("a 32-bit reply budget"))?;
-        let limit = NonZeroU32::new(frame).ok_or_else(|| invalid("nonzero reply budget"))?;
-        let connection = if cold {
-            BlockingIpcClient::connect_cold_authenticated(endpoint, credential, limit, options)?
-        } else {
-            BlockingIpcClient::connect_authenticated_preferring_capabilities(
-                endpoint,
-                credential,
-                limit,
-                options,
-                vec![
-                    se_host::CAPABILITY_IPC_CAPABILITIES.into(),
-                    se_host::CAPABILITY_ATLAS_ASK.into(),
-                ],
-            )?
-        };
-        Ok(Self {
-            connection,
-            request_id: 0,
-            source_hash: None,
-        })
-    }
-    pub fn connect_guest(
-        endpoint: &EndpointRecord,
-        cwd: se_types::NativePath,
-        options: &ClientOptions,
-        cold: bool,
-    ) -> Result<Self> {
-        let cred = ClientCredential::GuestBootstrap(cwd);
-        let client = Self::open(endpoint, cred, options, cold)?;
-        if client.connection.negotiated().lease.is_none() {
-            return Err(invalid("a host-issued guest ticket"));
-        }
-        Ok(client)
-    }
-    pub fn guest_ticket(&self) -> Option<&se_host::ConnectionTicket> {
-        self.connection
-            .negotiated()
-            .lease
-            .as_ref()
-            .filter(|ticket| ticket.agent.is_none())
-    }
-    pub fn is_leased(&self) -> bool {
-        self.connection.negotiated().lease.is_some()
-    }
-    pub fn is_consumed(&self) -> bool {
-        self.connection.is_consumed()
-    }
-    pub fn connect_renewed(
-        endpoint: &EndpointRecord,
-        secret: &se_types::Secret,
-        options: &ClientOptions,
-        cold: bool,
-    ) -> Result<Self> {
-        let cred = ClientCredential::SessionBootstrap(clone_secret(secret)?);
-        let mut client = Self::open(endpoint, cred, options, cold)?;
-        let ticket = client
-            .connection
-            .negotiated()
-            .lease
-            .as_ref()
-            .filter(|t| t.agent.is_some() && t.session.is_some())
-            .ok_or_else(|| invalid("a host-issued session ticket"))?;
-        let requested =
-            std::env::var("SE_SESSION").map_err(|_| invalid("the launched session handle"))?;
-        if ticket
-            .session
-            .as_ref()
-            .is_none_or(|s| s.as_str() != requested)
-        {
-            return Err(invalid("the same launched session handle"));
-        }
-        client.source_hash = Some(Sha256::digest(secret.expose()).into());
-        Ok(client)
-    }
-    pub fn connect(
-        endpoint: &EndpointRecord,
-        secret: &se_types::Secret,
-        options: &ClientOptions,
-    ) -> Result<Self> {
-        Self::open(
-            endpoint,
-            ClientCredential::Session(clone_secret(secret)?),
-            options,
-            false,
-        )
-    }
-    pub fn connect_cold(
-        endpoint: &EndpointRecord,
-        secret: &se_types::Secret,
-        options: &ClientOptions,
-    ) -> Result<Self> {
-        Self::open(
-            endpoint,
-            ClientCredential::Session(clone_secret(secret)?),
-            options,
-            true,
-        )
-    }
-    pub fn forward(
-        &mut self,
-        secret: &se_types::Secret,
-        op: AnyOp,
-        options: &ClientOptions,
-    ) -> Result<AnyOutput> {
-        self.request_id = self
-            .request_id
-            .checked_add(1)
-            .ok_or_else(|| invalid("an unexhausted request sequence"))?;
-        let budget = ExchangeBudget::for_operation(&op);
-        let expected = op.meta().family.schema();
-        let keyed = op
-            .idempotency_key()
-            .map(|key| (op.meta().name.to_owned(), key.clone()));
-        let mut call = operation(
-            op,
-            &CliSelections::default(),
-            self.connection.negotiated().generation,
-        )?;
-        call.request_id = self.request_id;
-        call.cli_selections = None;
-        call.authority = Some(
-            if let Some(ticket) = self.connection.negotiated().lease.as_ref() {
-                if let Some(hash) = self.source_hash {
-                    if <[u8; 32]>::from(Sha256::digest(secret.expose())) != hash {
-                        return Err(invalid("the original renewed session credential"));
-                    }
-                } else if secret.expose() != ticket.secret.expose() {
-                    return Err(invalid("the original guest ticket"));
-                }
-                se_host::PresentedAuthority::Lease(clone_secret(&ticket.secret)?)
-            } else {
-                se_host::PresentedAuthority::Session(clone_secret(secret)?)
-            },
-        );
-        if options
-            .expected_generation
-            .is_some_and(|expected| expected != call.generation)
-        {
-            return Err(invalid("the expected session transport generation"));
-        }
-        ensure_host_supports_stop_if_idle(&self.connection, &call)?;
-        let output = exchange_connected(
-            &mut self.connection,
-            call.generation,
-            call,
-            options,
-            budget,
-            Instant::now(),
-            keyed.as_ref(),
-        )?;
-        decode(output, &expected).map_err(|error| uncertain(keyed.as_ref(), error))
-    }
 }
 
 #[cfg(test)]
@@ -661,4 +645,48 @@ fn full_wait_watch_operations_have_transport_headroom()
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn autostart_policy_upgrades_pre_reply_no_without_overriding_yes() {
+    use se_types::ErrorCommitted;
+
+    let connect_no = || invalid("connect failed").with_committed(ErrorCommitted::No);
+    assert_eq!(
+        PreReplyPolicy::Fresh
+            .map_pre_reply(connect_no())
+            .committed(),
+        ErrorCommitted::No
+    );
+    assert_eq!(
+        PreReplyPolicy::AfterAutostart
+            .map_pre_reply(connect_no())
+            .committed(),
+        ErrorCommitted::Unknown
+    );
+    let not_sent = || invalid("not sent");
+    assert_eq!(
+        PreReplyPolicy::Fresh.map_not_sent(not_sent()).committed(),
+        ErrorCommitted::No
+    );
+    assert_eq!(
+        PreReplyPolicy::AfterAutostart
+            .map_not_sent(not_sent())
+            .committed(),
+        ErrorCommitted::Unknown
+    );
+    let committed_yes = || invalid("already committed").with_committed(ErrorCommitted::Yes);
+    assert_eq!(
+        PreReplyPolicy::AfterAutostart
+            .map_pre_reply(committed_yes())
+            .committed(),
+        ErrorCommitted::Yes
+    );
+    assert_eq!(
+        PreReplyPolicy::AfterAutostart
+            .map_not_sent(committed_yes())
+            .committed(),
+        ErrorCommitted::Yes
+    );
 }

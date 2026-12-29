@@ -104,5 +104,6 @@ fn unreadable(path: &Path, error: std::io::Error) -> SeError {
         reason: error.to_string(),
         next_step: "Restore read access or select an existing user file with SE_CONFIG".into(),
     }))
+    .with_committed(se_types::ErrorCommitted::No)
     .with_cause(error)
 }

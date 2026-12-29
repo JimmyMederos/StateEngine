@@ -421,69 +421,71 @@ fn authorize(
     observed_database: Option<&Target>,
     at: &str,
 ) -> Result<Option<PinnedStore>> {
-    if !matches!(id, "home.permissions" | "store.permissions") {
-        return Err(refused(
-            id,
-            "restore the named permission invariant first; other repairs require normal store and custody admission",
-        ));
-    }
-    if cx.session.is_some() {
-        return Err(refused(
-            id,
-            "permission repair requires native owner presence",
-        ));
-    }
-    let owner = &root.pin.snapshot().owner;
-    crate::runtime::Installation::verify_repair_marker(&cx.home, owner)?;
-    if root.check.state == CheckState::Ok
-        && observed_database.is_some_and(|database| database.check.state == CheckState::Ok)
-    {
-        let caller = protected_custody(cx, at)?
-            .and_then(|caller| caller.owner)
-            .ok_or_else(|| refused(id, "protected owner admission is unavailable"))?;
-        caller.authorize("doctor.repair", owner, false, true)?;
-        return Ok(None);
-    }
-    se_proc::verify_repair_read(&root.pin).map_err(native)?;
+    crate::route::setup::uncommitted((|| {
+        if !matches!(id, "home.permissions" | "store.permissions") {
+            return Err(refused(
+                id,
+                "restore the named permission invariant first; other repairs require normal store and custody admission",
+            ));
+        }
+        if cx.session.is_some() {
+            return Err(refused(
+                id,
+                "permission repair requires native owner presence",
+            ));
+        }
+        let owner = &root.pin.snapshot().owner;
+        crate::runtime::Installation::verify_repair_marker(&cx.home, owner)?;
+        if root.check.state == CheckState::Ok
+            && observed_database.is_some_and(|database| database.check.state == CheckState::Ok)
+        {
+            let caller = protected_custody(cx, at)?
+                .and_then(|caller| caller.owner)
+                .ok_or_else(|| refused(id, "protected owner admission is unavailable"))?;
+            caller.authorize("doctor.repair", owner, false, true)?;
+            return Ok(None);
+        }
+        se_proc::verify_repair_read(&root.pin).map_err(native)?;
 
-    let database = match observed_database {
-        Some(target) => Some(target.pin.reopen_unchanged().map_err(native)?),
-        None => PermissionRepairPin::open(&cx.home.join("state.db")).map_err(native)?,
-    };
-    let Some(database) = database else {
-        crate::route::setup::require_no_prior_store_metadata(&cx.home)?;
-        crate::route::owner::without_store(&cx.home)?.authorize(
+        let database = match observed_database {
+            Some(target) => Some(target.pin.reopen_unchanged().map_err(native)?),
+            None => PermissionRepairPin::open(&cx.home.join("state.db")).map_err(native)?,
+        };
+        let Some(database) = database else {
+            crate::route::setup::require_no_prior_store_metadata(&cx.home)?;
+            crate::route::owner::without_store(&cx.home)?.authorize(
+                "doctor.repair",
+                owner,
+                false,
+                true,
+            )?;
+            require_no_store(&cx.home, id)?;
+            return Ok(None);
+        };
+        let runtime = PermissionRepairPin::open(&cx.home.join("runtime.lock"))
+            .map_err(native)?
+            .ok_or_else(|| refused(id, "the initialized home's runtime lock is missing"))?;
+        let (inventory, runtime_lock) = se_store::SqliteFactory::permission_repair_owner_guard(
+            &database,
+            &runtime,
+            crate::route::owner::budget()?,
+        )
+        .map_err(|error| se_core::store_error::store_error(&error))?;
+        if inventory.owners.len() != 1 {
+            return Err(refused(id, "expected one protected owner registration"));
+        }
+        crate::route::owner::from_inventory(&inventory)?.authorize(
             "doctor.repair",
             owner,
             false,
             true,
         )?;
-        require_no_store(&cx.home, id)?;
-        return Ok(None);
-    };
-    let runtime = PermissionRepairPin::open(&cx.home.join("runtime.lock"))
-        .map_err(native)?
-        .ok_or_else(|| refused(id, "the initialized home's runtime lock is missing"))?;
-    let (inventory, runtime_lock) = se_store::SqliteFactory::permission_repair_owner_guard(
-        &database,
-        &runtime,
-        crate::route::owner::budget()?,
-    )
-    .map_err(|error| se_core::store_error::store_error(&error))?;
-    if inventory.owners.len() != 1 {
-        return Err(refused(id, "expected one protected owner registration"));
-    }
-    crate::route::owner::from_inventory(&inventory)?.authorize(
-        "doctor.repair",
-        owner,
-        false,
-        true,
-    )?;
-    Ok(Some(PinnedStore {
-        _database: database,
-        _runtime: runtime,
-        _runtime_lock: runtime_lock,
-    }))
+        Ok(Some(PinnedStore {
+            _database: database,
+            _runtime: runtime,
+            _runtime_lock: runtime_lock,
+        }))
+    })())
 }
 
 fn protected_custody(cx: &Bootstrap, at: &str) -> Result<Option<super::Caller>> {

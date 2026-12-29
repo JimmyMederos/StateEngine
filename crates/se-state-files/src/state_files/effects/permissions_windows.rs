@@ -180,4 +180,8 @@ impl Pin {
             Err(error) => Err(error),
         }
     }
+    pub(in crate::state_files) fn has_blocking_directory_acl(&self) -> Result<bool> {
+        self.snapshot()?;
+        Ok(false)
+    }
 }

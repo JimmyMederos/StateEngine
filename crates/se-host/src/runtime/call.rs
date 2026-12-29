@@ -381,6 +381,7 @@ pub struct ExecutedCall {
     pub output: se_core::ops::AnyOutput,
     pub write_timings: Option<se_store::WriteTimings>,
     pub committed: Option<CommittedWrite>,
+    pub reply_committed: Option<se_types::ErrorCommitted>,
     pub capture_commits: Vec<se_core::ops::CaptureCommitDiagnostics>,
     pub capture_keys: Vec<String>,
 }

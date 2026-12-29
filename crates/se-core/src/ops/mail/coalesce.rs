@@ -60,10 +60,12 @@ pub(super) fn reserve_coalesced_bounded<S: MailSnapshot>(
                     more_pending: false,
                 },
                 value,
-            )?;
+            )
+            .map_err(|error| error.with_committed(se_types::ErrorCommitted::Yes))?;
             let mut seen = excluded;
             seen.extend(reservation.ids.iter().cloned());
-            let (waiting, _, _) = select_unread(cx, &target, &seen, reoffer.any(), maximum_ids)?;
+            let (waiting, _, _) = select_unread(cx, &target, &seen, reoffer.any(), maximum_ids)
+                .map_err(|error| error.with_committed(se_types::ErrorCommitted::Yes))?;
             reservation.more_pending = !waiting.is_empty();
             return Ok(OpStep::Complete(Read::Present { value: reservation }));
         }

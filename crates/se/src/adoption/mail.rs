@@ -160,7 +160,7 @@ impl MailWait {
                 return Ok(0);
             }
             input.offered = self.offered.clone();
-            let response = match forward_to(cx, input.clone(), &target) {
+            let response = match forward_to(cx, input.clone(), &target, false) {
                 Ok(value) => value,
                 // Only the authenticated IPC owner ancestry refusal ends this
                 // managed-tree waiter. The outer entry retains its diagnostic.

@@ -113,6 +113,15 @@ pub(crate) async fn reconcile_expired_leases(
         &deadline,
     )
     .await
+    .map(|outcome| outcome.disconnected)
+}
+
+/// Result of expired-lease reconciliation: `had_work` is true whenever any
+/// matching expired lease entered revocation/disconnect (so a store write may
+/// have committed even if `disconnected == 0`).
+pub(crate) struct ReconcileOutcome {
+    pub(crate) disconnected: usize,
+    pub(crate) had_work: bool,
 }
 
 /// Shared durable expiry reconciliation usable by external RPCs, `se status`/`agent show`,
@@ -123,19 +132,23 @@ pub(crate) async fn reconcile_expired_on_execution(
     project: Option<&ProjectId>,
     agent_filter: Option<&AgentId>,
     deadline: &Deadline,
-) -> Result<usize> {
+) -> Result<ReconcileOutcome> {
     let now_us = now_unix_micros()?;
     let expired = execution.external.expired_leases(project, now_us)?;
     let mut reconciled = 0usize;
+    let mut had_work = false;
     for lease in expired {
         if agent_filter.is_some_and(|a| a != &lease.agent_id) {
             continue;
         }
+        let prior = had_work;
         let _guard = execution
             .external
-            .agent_lock(&lease.project_id, &lease.agent_id)?
+            .agent_lock(&lease.project_id, &lease.agent_id)
+            .map_err(|error| crate::guard_prior_write(prior, error))?
             .lock_owned()
             .await;
+        had_work = true;
         reconcile_pending_revocations_on_execution(
             execution,
             owner,
@@ -143,7 +156,8 @@ pub(crate) async fn reconcile_expired_on_execution(
             &lease.agent_id,
             deadline,
         )
-        .await?;
+        .await
+        .map_err(|error| crate::guard_prior_write(had_work, error))?;
         let outcome = fenced_disconnect_locked_on_execution(
             execution,
             owner,
@@ -156,15 +170,19 @@ pub(crate) async fn reconcile_expired_on_execution(
             lease.cleanup_reason.unwrap_or(EXPIRED_LEASE_REASON),
             deadline,
         )
-        .await?;
+        .await
+        .map_err(|error| crate::guard_prior_write(had_work, error))?;
         if let Some(warn) = outcome.observer_warning {
-            return Err(warn);
+            return Err(crate::guard_prior_write(had_work, warn));
         }
         if outcome.revoked {
             reconciled += 1;
         }
     }
-    Ok(reconciled)
+    Ok(ReconcileOutcome {
+        disconnected: reconciled,
+        had_work,
+    })
 }
 
 async fn revoke_expired_lease_on_store(

@@ -262,7 +262,7 @@ impl BundleFile {
     #[cfg(unix)]
     fn refused(self, error: SeError, path: &Path) -> SeError {
         noting(
-            error,
+            super::setup::after_prior_write(error),
             &format!(
                 "The move was refused. The bundle written to {} was left in place. Retry with a new --output path before importing elsewhere.",
                 shown(path)
@@ -275,7 +275,7 @@ impl BundleFile {
         match self.remove() {
             Ok(()) => error,
             Err(left) => noting(
-                error,
+                super::setup::after_prior_write(error),
                 &format!(
                     "The bundle at {} could not be removed ({left}). Check the file before retrying with a new --output path.",
                     shown(path)
@@ -339,7 +339,11 @@ fn refused_move_retains_the_written_bundle() -> std::result::Result<(), Box<dyn 
 {
     let path = std::env::temp_dir().join(format!("bundle-{}.json", uuid::Uuid::new_v4()));
     let file = BundleFile::create(&path, b"copy")?;
-    let error = file.refused(SeError::invalid("move", "a current export"), &path);
+    let error = file.refused(
+        SeError::invalid("move", "a current export").with_committed(ErrorCommitted::No),
+        &path,
+    );
+    assert_eq!(error.committed(), ErrorCommitted::Unknown);
     let bytes = std::fs::read(&path)?;
     std::fs::remove_file(&path)?;
     assert_eq!(bytes, b"copy");

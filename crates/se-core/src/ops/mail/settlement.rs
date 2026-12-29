@@ -62,7 +62,8 @@ pub fn settle_resolved<S: MailSnapshot>(
     {
         Read::Present { value } => {
             return settlement_committed(cx, then, value)
-                .map(|value| OpStep::Complete(Read::Present { value }));
+                .map(|value| OpStep::Complete(Read::Present { value }))
+                .map_err(|error| error.with_committed(se_types::ErrorCommitted::Yes));
         }
         Read::Absent { .. } => (),
         Read::Unknown { what } => {

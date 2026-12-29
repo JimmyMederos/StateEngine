@@ -50,6 +50,7 @@ fn completed(output: se_core::ops::AnyOutput) -> ExecutedCall {
         output,
         write_timings: None,
         committed: None,
+        reply_committed: None,
         capture_commits: vec![],
         capture_keys: vec![],
     }

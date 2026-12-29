@@ -117,6 +117,24 @@ impl PermissionRepairPin {
         ))
     }
 
+    /// True when this pinned directory has a platform ACL (such as a Linux
+    /// default ACL or Darwin extended ACL) that survives `chmod 0700`.
+    pub fn has_blocking_directory_acl(&self) -> Result<bool> {
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        {
+            self.pin.check()?;
+            let blocked = self.pin.has_blocking_directory_acl()?;
+            self.pin.check()?;
+            Ok(blocked)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        Err(failure(
+            StateFileErrorCode::Unsupported,
+            "permission observation requires Linux, macOS or Windows",
+            &self.path,
+        ))
+    }
+
     #[cfg(windows)]
     pub fn verify_no_foreign_writer(&self) -> Result<()> {
         self.pin.verify_no_foreign_writer()

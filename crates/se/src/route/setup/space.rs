@@ -47,9 +47,11 @@ pub(super) fn diagnose(
     if free(parent) != Some(0) {
         return error;
     }
+    let committed = error.committed();
     SeError::new(Detail::StoreDiskFull(details::StoreDiskFull {
         path: path.display().to_string(),
         free_bytes: Some(0),
     }))
+    .with_committed(committed)
     .with_cause(error)
 }

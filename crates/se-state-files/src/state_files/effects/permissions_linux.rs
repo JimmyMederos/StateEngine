@@ -166,6 +166,13 @@ impl Pin {
             && (snapshot.kind == PermissionKind::File
                 || !super::metadata::has_default_acl(&self.directory()?, &self.path)?))
     }
+    pub(in crate::state_files) fn has_blocking_directory_acl(&self) -> Result<bool> {
+        let snapshot = self.snapshot()?;
+        if snapshot.kind != PermissionKind::Directory {
+            return Ok(false);
+        }
+        super::metadata::has_default_acl(&self.directory()?, &self.path)
+    }
 
     /// A metadata-capable descriptor: fgetxattr refuses O_PATH pins.
     fn directory(&self) -> Result<File> {

@@ -305,7 +305,9 @@ pub fn plan<S: Snapshot>(
     {
         Read::Present { value } => {
             then.replayed = true;
-            return committed(cx, then, value).map(OpStep::Complete);
+            return committed(cx, then, value)
+                .map(OpStep::Complete)
+                .map_err(|error| error.with_committed(se_types::ErrorCommitted::Yes));
         }
         Read::Absent { .. } => (),
         Read::Unknown { what } => {

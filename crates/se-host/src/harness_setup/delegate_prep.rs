@@ -1,6 +1,8 @@
 //! Live catalog-harness preparation for owner `agent.create`/`delegate.start`
 //! and authorized agent-initiated `delegate.start`.
-use super::live::{AgentHarnessTarget, ensure_harness_for_agent, ensure_harness_for_owner};
+use super::live::{
+    AgentHarnessTarget, EnsuredHarness, ensure_harness_for_agent, ensure_harness_for_owner,
+};
 use crate::{
     client::lease::Deadline,
     runtime::{BlockingClass, ExecutionContext, HostedCall},
@@ -14,7 +16,7 @@ pub(crate) async fn prepare_for_call(
     context: &ExecutionContext,
     admitted: &HostedCall,
     deadline: &Deadline,
-) -> Result<Option<ConfigFile>> {
+) -> Result<Option<EnsuredHarness>> {
     let (provider, harness, requested_profile, allow_agent) = match admitted.input.as_op() {
         Some(se_core::ops::AnyOp::AgentCreate(input)) => (
             input.provider,

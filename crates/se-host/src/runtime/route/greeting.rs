@@ -32,6 +32,7 @@ impl HostedRouter {
         let active = grant.external_active.clone();
         let result = async {
             if let Err(error) = self.check_open() {
+                let error = crate::guard_prior_write(claim.is_some(), error);
                 pending.refuse(envelope(&error)?).await?;
                 return Err(error);
             }
@@ -44,6 +45,7 @@ impl HostedRouter {
                     self.response_bytes,
                     grant.connection_ticket(),
                     self.store_id.as_deref(),
+                    claim.is_some(),
                 )
                 .await?;
             Ok(AcceptedPeer::Operation(Box::new(HostedConnection {

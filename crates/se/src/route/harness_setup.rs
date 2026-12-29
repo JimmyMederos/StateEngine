@@ -36,11 +36,13 @@ pub(super) fn prepare(cx: &Bootstrap, input: &ProjectInit) -> Result<ConfigFile>
 }
 
 pub(super) fn list(cx: &Bootstrap) -> Result<AnyOutput> {
-    let config_file = match &cx.config.origin {
-        Origin::File(path) => Some(path.as_path()),
-        Origin::BuiltIn => None,
-    };
-    Ok(se_host::harness_setup::listing::list_harnesses(&cx.config.value, config_file)?.into())
+    super::setup::uncommitted((|| {
+        let config_file = match &cx.config.origin {
+            Origin::File(path) => Some(path.as_path()),
+            Origin::BuiltIn => None,
+        };
+        Ok(se_host::harness_setup::listing::list_harnesses(&cx.config.value, config_file)?.into())
+    })())
 }
 
 pub(super) fn prepare_direct_agent_harness(
@@ -48,32 +50,46 @@ pub(super) fn prepare_direct_agent_harness(
     files: &Files,
     harness: &str,
     provider: Option<Provider>,
-) -> Result<ConfigFile> {
+) -> Result<(ConfigFile, bool)> {
     if cx.config.value.harnesses.contains_key(harness)
         || Provider::from_id(harness).is_some_and(|p| p.registration().selectable)
     {
-        return Ok(cx.config.value.clone());
+        return Ok((cx.config.value.clone(), false));
     }
     let path = match &cx.config.origin {
         Origin::File(path) => path.clone(),
         Origin::BuiltIn => cx.home.join("config.toml"),
     };
-    let mut pin = se_proc::OwnedFile::open(&path)
-        .map_err(|e| scope::unreadable("harness configuration", &e.to_string()))?;
-    let (observed, prior) = home_config::load_observed_config(&mut pin)?;
-    let Some((updated, descriptor)) =
-        se_host::harness_setup::live::prepare_preset(&observed, harness, provider, Some(&path))?
-    else {
-        return Ok(observed);
+    let prepared = super::setup::uncommitted((|| {
+        let mut pin = se_proc::OwnedFile::open(&path)
+            .map_err(|e| scope::unreadable("harness configuration", &e.to_string()))?;
+        let (observed, prior) = home_config::load_observed_config(&mut pin)?;
+        let Some((updated, descriptor)) = se_host::harness_setup::live::prepare_preset(
+            &observed,
+            harness,
+            provider,
+            Some(&path),
+        )?
+        else {
+            return Ok(Err(observed));
+        };
+        let bytes = se_host::harness_setup::live::encode_preset_update(
+            &prior,
+            &updated,
+            harness,
+            &descriptor,
+        )?;
+        Ok(Ok((pin, prior, updated, bytes)))
+    })())?;
+    let (pin, prior, updated, bytes) = match prepared {
+        Ok(ready) => ready,
+        Err(observed) => return Ok((observed, false)),
     };
-    let bytes =
-        se_host::harness_setup::live::encode_preset_update(&prior, &updated, harness, &descriptor)?;
     home_config::publish_bytes(&path, pin, files, prior.as_deref(), bytes.as_bytes())?;
-    Ok(updated)
+    Ok((updated, true))
 }
 
 pub(super) fn add(cx: &Bootstrap, input: HarnessAdd) -> Result<AnyOutput> {
-    input.validate()?;
     let path = match &cx.config.origin {
         Origin::File(path) => path.clone(),
         Origin::BuiltIn => cx.home.join("config.toml"),
@@ -92,22 +108,25 @@ pub(super) fn add(cx: &Bootstrap, input: HarnessAdd) -> Result<AnyOutput> {
             ("full".into(), PermissionChoice::default()),
         ]),
     };
-    if cx.config.value.harnesses.contains_key(&input.name) {
-        return Err(SeError::invalid(
-            "harness name",
-            &format!(
-                "a new name; [harnesses.{}] already exists in {}. Edit that entry there, or choose another name",
-                input.name,
-                path.display()
-            ),
-        ));
-    }
-    let mut proposed = cx.config.value.clone();
-    proposed
-        .harnesses
-        .insert(input.name.clone(), descriptor.clone());
-    resolve_command(&proposed, &input.name)?;
-    let observed_owner = home_config::authorize(cx, None, "harness.add")?;
+    let observed_owner = super::setup::uncommitted((|| {
+        input.validate()?;
+        if cx.config.value.harnesses.contains_key(&input.name) {
+            return Err(SeError::invalid(
+                "harness name",
+                &format!(
+                    "a new name; [harnesses.{}] already exists in {}. Edit that entry there, or choose another name",
+                    input.name,
+                    path.display()
+                ),
+            ));
+        }
+        let mut proposed = cx.config.value.clone();
+        proposed
+            .harnesses
+            .insert(input.name.clone(), descriptor.clone());
+        resolve_command(&proposed, &input.name)?;
+        home_config::authorize(cx, None, "harness.add")
+    })())?;
     let Some(lease) = home_config::try_exclusive_home(cx)? else {
         return home_config::forward_live(
             cx,
@@ -117,8 +136,8 @@ pub(super) fn add(cx: &Bootstrap, input: HarnessAdd) -> Result<AnyOutput> {
             "se harness add",
         );
     };
-    home_config::authorize(cx, Some(&lease.files), "harness.add")?;
     let files = &lease.files;
+    home_config::authorize(cx, Some(files), "harness.add")?;
     let mut pin = se_proc::OwnedFile::open(&path)
         .map_err(|e| scope::unreadable("harness configuration", &e.to_string()))?;
     let (observed, prior) = home_config::load_observed_config(&mut pin)?;

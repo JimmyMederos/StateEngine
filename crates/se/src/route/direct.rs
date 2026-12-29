@@ -55,19 +55,50 @@ impl Outcome {
         }
     }
 }
+/// Inputs for one synchronous direct route under a held runtime lease.
+pub struct DirectCall<'a> {
+    pub admission: &'a Admission,
+    pub terminal: &'a HumanTerminal,
+    pub kernel: &'a Kernel,
+    pub op: AnyOp,
+    pub selections: &'a se_core::ops::CliSelections,
+    pub prior_write: bool,
+}
 /// A custody result carries no store read lease. The caller must release its
 /// direct shared runtime lease before activating or forwarding to a host.
 pub fn execute<S: DirectStore>(
     store: &mut S,
     lease: &dyn RuntimeLease,
-    admission: &Admission,
-    terminal: &HumanTerminal,
-    kernel: &Kernel,
-    op: AnyOp,
-    selections: &se_core::ops::CliSelections,
+    call: DirectCall<'_>,
 ) -> Result<Outcome> {
+    let DirectCall {
+        admission,
+        terminal,
+        kernel,
+        op,
+        selections,
+        prior_write,
+    } = call;
     let operation = op.meta().name;
-    let step = plan(store, admission, terminal, kernel, op, selections)?;
+    let guard_prior_write = |error: SeError| {
+        if prior_write && error.committed() == se_types::ErrorCommitted::No {
+            error.with_committed(se_types::ErrorCommitted::Unknown)
+        } else {
+            error
+        }
+    };
+    let step = plan(
+        store,
+        DirectCall {
+            admission,
+            terminal,
+            kernel,
+            op,
+            selections,
+            prior_write,
+        },
+    )
+    .map_err(guard_prior_write)?;
     match step {
         OpStep::Complete(output) => Ok(Outcome::Complete(output)),
         OpStep::Custody(plan) => Ok(Outcome::Custody(plan)),
@@ -82,9 +113,14 @@ pub fn execute<S: DirectStore>(
             } else {
                 Vec::new()
             };
-            let receipt = store
-                .append(batch, lease)
-                .map_err(|error| write_error(&error, operation, key.as_ref(), &natural_events))?;
+            let receipt = store.append(batch, lease).map_err(|error| {
+                guard_prior_write(write_error(
+                    &error,
+                    operation,
+                    key.as_ref(),
+                    &natural_events,
+                ))
+            })?;
             let committed_events = receipt.events.clone();
             let continuation = (|| {
                 let mut snapshot = store
@@ -132,15 +168,24 @@ pub fn execute<S: DirectStore>(
 
 fn plan<S: ReadStore>(
     store: &S,
-    admission: &Admission,
-    terminal: &HumanTerminal,
-    kernel: &Kernel,
-    op: AnyOp,
-    selections: &se_core::ops::CliSelections,
+    call: DirectCall<'_>,
 ) -> Result<OpStep<AnyOutput, Then, CustodyPlan>> {
-    let mut snapshot = store
-        .snapshot(read_scope(admission))
-        .map_err(|e| store_error(&e))?;
+    let DirectCall {
+        admission,
+        terminal,
+        kernel,
+        op,
+        selections,
+        prior_write,
+    } = call;
+    let mut snapshot = store.snapshot(read_scope(admission)).map_err(|e| {
+        let error = store_error(&e);
+        if prior_write {
+            error
+        } else {
+            error.with_committed(se_types::ErrorCommitted::No)
+        }
+    })?;
     let planned = plan_snapshot(&mut snapshot, admission, terminal, kernel, op, selections);
     let closed = snapshot.close().map_err(|e| store_error(&e));
     let step = match planned {

@@ -160,9 +160,16 @@ pub(crate) async fn execute_harness_add(
         output: output.into(),
         write_timings: None,
         committed: None,
+        reply_committed: None,
         capture_commits: Vec::new(),
         capture_keys: Vec::new(),
     })
+}
+
+#[cfg(feature = "listener")]
+pub(crate) struct EnsuredHarness {
+    pub config: ConfigFile,
+    pub published: bool,
 }
 
 #[cfg(feature = "listener")]
@@ -172,7 +179,7 @@ pub(crate) async fn ensure_harness_for_owner(
     provider: Option<Provider>,
     harness: &str,
     deadline: &Deadline,
-) -> Result<ConfigFile> {
+) -> Result<EnsuredHarness> {
     require_owner(admission, "harness.reload")?;
     let name = harness.to_owned();
     run_live_config(context, deadline, move |state_dir, live, custody| {
@@ -204,7 +211,7 @@ pub(crate) async fn ensure_harness_for_agent(
     harness: &str,
     target: AgentHarnessTarget<'_>,
     deadline: &Deadline,
-) -> Result<ConfigFile> {
+) -> Result<EnsuredHarness> {
     if !matches!(admission.actor, Actor::Agent(_)) {
         return Err(owner_required("delegate.start"));
     }
@@ -300,7 +307,8 @@ fn add_harness_blocking(
         ));
     }
     publish_bytes(state_dir, &path, pin, prior.as_deref(), bytes.as_bytes())?;
-    reload_live(live, custody, updated, None)?;
+    reload_live(live, custody, updated, None)
+        .map_err(|error| crate::guard_prior_write(true, error))?;
     Ok(HarnessAddOutput {
         name: input.name,
         command: input.command,
@@ -328,18 +336,24 @@ fn ensure_harness_blocking(
     provider: Option<Provider>,
     harness: &str,
     caller: HarnessCaller<'_>,
-) -> Result<ConfigFile> {
+) -> Result<EnsuredHarness> {
     let _guard = live.lock_write()?;
     if let Some(current) = live.snapshot()?
         && current.harnesses.contains_key(harness)
     {
-        return Ok(current);
+        return Ok(EnsuredHarness {
+            config: current,
+            published: false,
+        });
     }
     let (path, pin, observed, prior) =
         open_observed_config(state_dir, live, "harness configuration")?;
     if observed.harnesses.contains_key(harness) {
         reload_live(live, custody, observed.clone(), None)?;
-        return Ok(observed);
+        return Ok(EnsuredHarness {
+            config: observed,
+            published: false,
+        });
     }
     if let HarnessCaller::Agent { parent, requested } = caller
         && se_core::ops::agent::authorized_agent_catalog_profile(
@@ -347,14 +361,20 @@ fn ensure_harness_blocking(
         )?
         .is_none()
     {
-        return Ok(observed);
+        return Ok(EnsuredHarness {
+            config: observed,
+            published: false,
+        });
     }
     let Some((updated, descriptor)) = prepare_preset(&observed, harness, provider, Some(&path))?
     else {
         if matches!(caller, HarnessCaller::Owner) {
             se_core::harness_selection::resolve(&observed, provider, Some(harness))?;
         }
-        return Ok(observed);
+        return Ok(EnsuredHarness {
+            config: observed,
+            published: false,
+        });
     };
     let bytes = encode_preset_update(&prior, &updated, harness, &descriptor)?;
     let parsed: ConfigFile = toml::from_str(&bytes)
@@ -366,8 +386,12 @@ fn ensure_harness_blocking(
         custody,
         parsed.clone(),
         Some((path, bytes.as_bytes())),
-    )?;
-    Ok(parsed)
+    )
+    .map_err(|error| crate::guard_prior_write(true, error))?;
+    Ok(EnsuredHarness {
+        config: parsed,
+        published: true,
+    })
 }
 
 #[cfg(all(

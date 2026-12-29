@@ -22,7 +22,7 @@ pub(crate) fn run(
         stderr.flush()
     };
     let prepared = prepare(cx, operation, &mut diagnostic);
-    let (mut connection, call, options) = match prepared {
+    let (mut connection, call, options, policy) = match prepared {
         Ok(prepared) => prepared,
         Err(error) => {
             return crate::render::error::write(
@@ -35,7 +35,8 @@ pub(crate) fn run(
         }
     };
     let mut sink_error = None;
-    let result = connection.follow_mail(call, &options, |output| {
+    let mut progress = se_host::client::lease::ExchangeProgress::NotSent;
+    let result = connection.follow_mail(call, &options, &mut progress, |output| {
         let rendered = render(output, cx.json, stdout);
         match rendered {
             Ok(()) => Ok(()),
@@ -59,6 +60,13 @@ pub(crate) fn run(
     match result {
         Ok(()) => Ok(0),
         Err(error) => {
+            let error = match progress {
+                se_host::client::lease::ExchangeProgress::ReplyReceived => error,
+                se_host::client::lease::ExchangeProgress::NotSent
+                | se_host::client::lease::ExchangeProgress::SendAttempted => {
+                    policy.map_pre_reply(error)
+                }
+            };
             crate::render::error::write(&error, &Default::default(), cx.json, stdout, stderr)
         }
     }
@@ -68,7 +76,12 @@ fn prepare(
     cx: &Bootstrap,
     operation: AnyOp,
     diagnostic: &mut dyn FnMut(&str) -> io::Result<()>,
-) -> Result<(BlockingConnection, se_host::IpcEnvelope, ClientOptions)> {
+) -> Result<(
+    BlockingConnection,
+    se_host::IpcEnvelope,
+    ClientOptions,
+    crate::ipc::PreReplyPolicy,
+)> {
     if let AnyOp::MessageList(input) = &operation
         && input.newest
     {
@@ -77,17 +90,18 @@ fn prepare(
             "follow streams oldest-first, so a newest-first cursor would miss mail sent after the first page; drop --follow for one-shot newest-first pages",
         ));
     }
-    let setup::Setup::Present((files, (reader, mut phase))) = setup::inspect_phase(&cx.home, None)?
+    let setup::Setup::Present((files, (reader, mut phase))) =
+        setup::uncommitted(setup::inspect_phase(&cx.home, None))?
     else {
         return Err(setup::required(cx));
     };
-    let mut caller = admit::observe_with_mode(
+    let mut caller = setup::uncommitted(admit::observe_with_mode(
         cx,
         &mut phase,
         &files,
         se_host::OwnerInventoryMode::ReadOnly,
         None,
-    )?;
+    ))?;
     if !matches!(caller.admission.actor, Actor::Human(_)) {
         phase.close().map_err(|e| store_error(&e))?;
         return Err(SeError::new(se_types::Detail::OwnerRequired(
@@ -112,26 +126,36 @@ fn prepare(
     // An SSH shell may select a different runtime directory. The protected
     // publication and native server proof identify the already-running host;
     // only an absent publication needs the ordinary startup rendezvous.
-    let endpoint = match execute::endpoint(&files)? {
-        Read::Present { value } => value,
-        Read::Absent { .. } => super::autostart::endpoint(cx, &files, &deadline, diagnostic)?,
+    let (endpoint, started_host) = match execute::endpoint(&files)? {
+        Read::Present { value } => (value, false),
+        Read::Absent { .. } => {
+            let host = super::autostart::endpoint_status(cx, &files, &deadline, diagnostic)?;
+            (host.endpoint, host.started)
+        }
         Read::Unreadable { source, reason, .. } => return Err(scope::unreadable(&source, &reason)),
         Read::Unknown { what } => return Err(scope::unreadable("runtime endpoint", &what)),
     };
-    let mut call = crate::ipc::operation(operation, &selections, endpoint.generation)?;
+    let policy = crate::ipc::PreReplyPolicy::from_autostart(started_host);
+    let mut call = crate::ipc::operation(operation, &selections, endpoint.generation)
+        .map_err(|e| policy.map_pre_reply(e))?;
     call.presence = caller.owner.as_ref().map(|owner| {
         se_host::client::presence::OwnerPresence::from_observation(owner.native_observation())
     });
-    crate::ipc::restore_host_image(&cx.home, &endpoint, &deadline)
-        .map_err(|error| scope::unreadable("protected executable cache", &error.to_string()))?;
+    crate::ipc::restore_host_image(&cx.home, &endpoint, &deadline).map_err(|error| {
+        policy.map_pre_reply(scope::unreadable(
+            "protected executable cache",
+            &error.to_string(),
+        ))
+    })?;
     let connection = BlockingIpcClient::connect_authenticated(
         &endpoint,
-        execute::credential(cx, &files)?,
+        execute::credential(cx, &files).map_err(|e| policy.map_pre_reply(e))?,
         NonZeroU32::new(se_host::client::wire::DEFAULT_REPLY_BYTES)
-            .ok_or_else(|| SeError::invalid("reply budget", "positive"))?,
+            .ok_or_else(|| policy.map_pre_reply(SeError::invalid("reply budget", "positive")))?,
         &options,
-    )?;
-    Ok((connection, call, options))
+    )
+    .map_err(|e| policy.map_pre_reply(e))?;
+    Ok((connection, call, options, policy))
 }
 
 fn render(output: se_host::OperationOutput, json: bool, stdout: &mut impl Write) -> io::Result<()> {

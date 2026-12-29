@@ -43,6 +43,7 @@ fn verify_multi_record_capture(
         session_credential(case)?,
         stop_hook(case)?,
         &options(),
+        ipc::PreReplyPolicy::Fresh,
     )?;
     assert!(
         matches!(replay, se_core::ops::AnyOutput::HookClaude(ref value) if value.value.receipt.as_ref().is_some_and(|receipt| matches!(receipt.result, se_core::ops::hook::CaptureResult::Duplicate)))
@@ -66,6 +67,7 @@ fn verify_multi_record_capture(
         session_credential(case)?,
         stop_hook(case)?,
         &options(),
+        ipc::PreReplyPolicy::Fresh,
     )?;
     let se_core::ops::AnyOutput::HookClaude(output) = captured else {
         return Err("multi-record capture returned another family".into());
@@ -139,6 +141,7 @@ fn verify_changed_range_and_partial_capture(
         session_credential(case)?,
         stop_hook(case)?,
         &options(),
+        ipc::PreReplyPolicy::Fresh,
     )
     .err()
     .ok_or("changed committed source range advanced capture")?;
@@ -165,6 +168,7 @@ fn verify_changed_range_and_partial_capture(
         session_credential(case)?,
         stop_hook(case)?,
         &options(),
+        ipc::PreReplyPolicy::Fresh,
     )
     .err()
     .ok_or("malformed trailing provider record returned success")?;
