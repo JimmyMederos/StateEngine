@@ -134,16 +134,30 @@ impl HostedRuntime {
     /// File and SQLite work run as one finite startup job before listener
     /// publication. Open never initializes missing state or invents a discovered G.
     pub async fn prepare(
-        _initialized: HostProcessInitialization,
+        initialized: HostProcessInitialization,
         options: HostStart,
         runtime: Handle,
         deadline: &crate::client::lease::Deadline,
+    ) -> Result<Self> {
+        Self::prepare_with_credential_check(initialized, options, runtime, deadline, None).await
+    }
+
+    /// Standalone hosts validate the machine credential on the pinned home
+    /// under the exclusive lease, before opening the store or claiming ownership.
+    pub async fn prepare_with_credential_check(
+        _initialized: HostProcessInitialization,
+        options: HostStart,
+        runtime: Handle,
+        deadline: &Deadline,
+        check: Option<CredentialCheck>,
     ) -> Result<Self> {
         let blocking = BlockingPool::with_jobs(runtime, options.limits.blocking_jobs)?;
         let work_pool = blocking.clone();
         let work_deadline = deadline.clone();
         blocking
-            .run_owned(deadline, move || prepare(options, work_pool, work_deadline))
+            .run_owned(deadline, move || {
+                prepare(options, work_pool, work_deadline, check)
+            })
             .await
     }
     pub fn configure(&mut self, configuration: se_config::config_policy::ConfigFile) -> Result<()> {
@@ -222,7 +236,10 @@ fn check_schema(
     }
 }
 
+type CredentialCheck = fn(&Files) -> Result<()>;
+
 fn acquire_home(
+    check: Option<CredentialCheck>,
     directory: &std::path::Path,
     deadline: &Deadline,
 ) -> Result<(Files, super::live::HomeWatch, Arc<File>)> {
@@ -243,6 +260,11 @@ fn acquire_home(
         "runtime lock",
     )?;
     acquire_runtime_lease(&lock, directory, deadline)?;
+    if let Some(check) = check {
+        check(&files)?;
+        // The earlier probe can miss a key restored while waiting for the lock.
+        home.record_key();
+    }
     Ok((files, home, Arc::new(lock)))
 }
 
@@ -250,10 +272,11 @@ fn prepare(
     options: HostStart,
     blocking: BlockingPool,
     deadline: crate::client::lease::Deadline,
+    check: Option<CredentialCheck>,
 ) -> Result<HostedRuntime> {
     deadline.remaining()?;
     check_limits(&options.limits)?;
-    let (files, home, lock) = acquire_home(&options.state_directory, &deadline)?;
+    let (files, home, lock) = acquire_home(check, &options.state_directory, &deadline)?;
     let store_options = se_store::StoreOptions {
         state_directory: options.state_directory.clone(),
         busy_timeout: HOST_STORE_BUSY_TIMEOUT,

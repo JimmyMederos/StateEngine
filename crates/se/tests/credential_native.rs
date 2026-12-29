@@ -124,6 +124,12 @@ fn absence_is_not_initialization() -> Check {
         .ok_or("ordinary runtime allocated a missing credential")?;
     assert!(error.to_string().contains("credential is missing"));
     assert_eq!(error.code(), se_types::Code::CredentialMissing);
+    assert!(matches!(
+        credential::refusal(&error),
+        Some(credential::Refusal::Missing)
+    ));
+    let remedy = error.body.remedy(&se_types::RenderCx::default())?;
+    assert!(remedy.text.contains("se remove --all") && remedy.text.contains("se init"));
     assert_eq!(error.committed(), se_types::ErrorCommitted::No);
     home.inventory(&[])
 }
@@ -147,6 +153,9 @@ fn malformed_is_not_replaced() -> Check {
             .err()
             .ok_or("invalid startup credential accepted")?;
         assert_eq!(error.code(), se_types::Code::SourceUnreadable);
+        assert!(
+            matches!(credential::refusal(&error), Some(credential::Refusal::Unreadable(reason)) if !reason.is_empty())
+        );
         assert_eq!(error.committed(), se_types::ErrorCommitted::No);
         assert!(
             fs::read(&path)? == prior,

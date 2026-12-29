@@ -81,9 +81,12 @@ pub(super) fn after_recovery(
             retained.retained
         ),
     };
-    if credential_refusal(&error) {
+    if credential::refusal(&error).is_some() {
         let mut error = error;
         if let Ok(mut remedy) = error.body.remedy(&se_types::RenderCx::default()) {
+            if !remedy.text.ends_with(['.', '!', '?']) {
+                remedy.text.push('.');
+            }
             remedy.text.push_str(&format!(
                 " The stale endpoint was retained as {retained_path}."
             ));

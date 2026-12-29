@@ -64,6 +64,21 @@ pub(crate) fn missing(home: &std::path::Path) -> SeError {
     }))
 }
 
+pub(crate) enum Refusal<'a> {
+    Missing,
+    Unreadable(&'a str),
+}
+
+pub(crate) fn refusal(error: &SeError) -> Option<Refusal<'_>> {
+    match error.body.detail() {
+        Detail::CredentialMissing(_) => Some(Refusal::Missing),
+        Detail::SourceUnreadable(detail) if detail.subject == SUBJECT => {
+            Some(Refusal::Unreadable(&detail.reason))
+        }
+        _ => None,
+    }
+}
+
 pub fn require(files: &Files) -> Result<Secret> {
     match read(files)? {
         Read::Present { value } => Ok(value),

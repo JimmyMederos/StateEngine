@@ -32,6 +32,7 @@ codes! {
     BypassNotOptedIn => ("bypass-not-opted-in", Refused, No) { profile: String } => "full bypass is only allowed through a saved, named profile", "add `bypass = true` under `[profiles.NAME]`, then → `se config set agent.A.profile NAME`";
     CaptureConsentMissing => ("capture-consent-missing", Refused, No) { session: SessionId } => "capture is off for this session", "the owner sets `capture.enabled = true` in the selected config.toml and relaunches";
     ConfigurationInvalid => ("configuration-invalid", Refused, No) { subject: String, reason: String, next_step: String } => "Configuration {subject}: {reason}", "{next_step}";
+    CredentialMissing => ("credential-missing", Refused, No) { home: String } => "machine credential is missing in {home}", "If `se remove --all` retired the credential, run `se init` in this same home. Otherwise restore the original credential from a trusted backup while the host is stopped, or use `se init` with a different, empty data home.";
     FeatureUnavailable => ("feature-unavailable", Refused, No) { subject: String, reason: String, next_step: String } => "Feature {subject}: {reason}", "{next_step}";
     ForgetNotCapturedRecord => ("forget-not-captured-record", Refused, No) { event: EventId, kind: String } => "only captured turns and messages can be erased; {event} is a {kind}", "pick a captured record";
     HomeUnsupportedLocation => ("home-unsupported-location", Refused, No) { home: String, kind: String } => "{home} is on a {kind} location; the store needs a local disk", "set `SE_HOME` to a local folder";
@@ -55,7 +56,6 @@ codes! {
     RuntimeIncompatible => ("runtime-incompatible", Refused, No) { subject: String, reason: String, next_step: String } => "Runtime {subject}: {reason}", "{next_step}";
     SecretToTerminalRefused => ("secret-to-terminal-refused", Refused, No) { what: String } => "refusing to print {what} to a terminal", "run it through a pipe (integrations only)";
     SessionAlreadyEnded => ("session-already-ended", Refused, No) { session: SessionId, at: UnixMicros } => "session {session} ended at {at}", "Use `se launch AGENT`";
-    CredentialMissing => ("credential-missing", Refused, No) { home: String } => "machine credential is missing in {home}", "Restore the original credential from a trusted backup while the host is stopped, or use `se init` with a different, empty data home.";
     SetupRequired => ("setup-required", Refused, No) { subject: String, reason: String, next_step: String } => "Setup {subject}: {reason}", "{next_step}";
     StoreMigrationFailed => ("store-migration-failed", Refused, Unknown) { from: u64, to: u64, step: String, rollback_copy: String } => "upgrade {from}→{to} failed at {step}; old copy kept at {rollback_copy}", "Use `se doctor`";
     StoreReadOnly => ("store-read-only", Refused, No) { path: String } => "{path} is read-only", "fix permissions or `SE_HOME`";

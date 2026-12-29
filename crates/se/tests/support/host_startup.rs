@@ -461,30 +461,63 @@ fn parse_without_temp_fixture(
     }))
 }
 
-fn child_refuses_missing_credential(f: &Fixture, machine: &MachineId) -> Check {
-    // Bypass the public preflight to exercise the authenticated child's own
-    // check, as if the credential vanished between the two processes.
-    let refused = host::start(
-        &f.options.state_directory,
-        &f.options.state_directory.join("config.toml"),
-        machine.clone(),
+fn credential_lost_before_lease(f: &Fixture, machine: &MachineId) -> Check {
+    let root = &f.options.state_directory;
+    publish(f, "credential", secret()?.expose())?;
+    route::credential::check_start(&route::files::Files::open(root)?)?;
+    std::fs::remove_file(root.join("credential"))?;
+    let engine = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let result = engine.block_on(se_host::HostedRuntime::prepare_with_credential_check(
+        se_host::initialize_host_process()?,
+        start_options(f, epoch(machine.clone())?)?,
+        engine.handle().clone(),
         &bound()?,
-    )
-    .err()
-    .ok_or("detached child started without a machine credential")?;
-    assert!(refused.child.is_some(), "{refused:?}");
-    assert_eq!(
-        refused.error.code(),
-        se_types::Code::CredentialMissing,
-        "{refused:?}"
-    );
+        Some(|files| {
+            let lock = std::fs::File::open(files.0.root().join("runtime.lock"))
+                .map_err(|e| se_core::scope::unreadable("runtime lock", &e.to_string()))?;
+            assert!(matches!(
+                lock.try_lock(),
+                Err(std::fs::TryLockError::WouldBlock)
+            ));
+            route::credential::check_start(files)
+        }),
+    ));
+    let error = result
+        .err()
+        .ok_or("prepared a host after losing the checked credential")?;
+    assert_eq!(error.code(), se_types::Code::CredentialMissing);
+    assert_eq!(error.committed(), se_types::ErrorCommitted::No);
+    std::fs::File::open(root.join("runtime.lock"))?.try_lock()?;
+    Ok(())
+}
+
+fn child_refuses_credential(f: &Fixture, machine: &MachineId, expected: se_types::Code) -> Check {
+    // Bypass the public preflight to exercise the authenticated child's own
+    // check, as if the credential changed between the two processes.
+    let home = &f.options.state_directory;
+    let refused = host::start(home, &home.join("config.toml"), machine.clone(), &bound()?)
+        .err()
+        .ok_or("detached child started without a valid machine credential")?;
+    let child = refused
+        .child
+        .as_ref()
+        .ok_or("starter never launched a child")?;
+    wait_native_exit(child.identity().ok_or("missing child identity")?)?;
+    assert!(!home.join("endpoint.json").try_exists()?);
+    std::fs::File::open(home.join("runtime.lock"))?.try_lock()?;
+    assert_eq!(refused.error.code(), expected, "{refused:?}");
     assert_eq!(refused.error.committed(), se_types::ErrorCommitted::No);
-    assert!(
-        !f.options
-            .state_directory
-            .join("endpoint.json")
-            .try_exists()?
-    );
+    if let se_types::Detail::SourceUnreadable(detail) = refused.error.body.detail() {
+        assert!(
+            detail
+                .reason
+                .starts_with("credential must contain exactly 32 protected bytes"),
+            "{detail:?}"
+        );
+        assert!(!detail.reason.contains("fix:"));
+    }
     Ok(())
 }
 
@@ -495,7 +528,11 @@ pub fn without_temp_client(args: &[std::ffi::OsString]) -> Check {
     seed_owner_principal(&f)?;
     let machine = route::identity::ensure_machine_identity(&f.options.state_directory)?;
     let before = std::fs::read(f.options.state_directory.join("machine.json"))?;
-    child_refuses_missing_credential(&f, &machine)?;
+    credential_lost_before_lease(&f, &machine)?;
+    child_refuses_credential(&f, &machine, se_types::Code::CredentialMissing)?;
+    publish(&f, "credential", &[7; 10])?;
+    child_refuses_credential(&f, &machine, se_types::Code::SourceUnreadable)?;
+    std::fs::remove_file(f.options.state_directory.join("credential"))?;
     let credential = secret()?;
     publish(&f, "credential", credential.expose())?;
     let ready: host::StartedHost = match host::start(

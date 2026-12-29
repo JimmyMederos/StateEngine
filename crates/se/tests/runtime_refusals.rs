@@ -210,13 +210,13 @@ fn missing_credential_refuses_explicit_and_automatic_start() -> Check {
 }
 
 #[test]
-fn truncated_credential_refuses_both_start_modes_without_replacement() -> Check {
+fn truncated_credential_refuses_explicit_and_automatic_start_without_replacement() -> Check {
     let f = stopped_home()?;
     let home = &f.options.state_directory;
     let path = home.join("credential");
     std::fs::copy(&path, home.join("saved-credential"))?;
     std::fs::write(&path, [7; 10])?;
-    for args in [&["up"][..], &["up", "--foreground"]] {
+    for args in [&["up"][..], &["up", "--foreground"], &["chief", "status"]] {
         refused_start(home, args, "source-unreadable")?;
         assert!(std::fs::read(&path)? == [7; 10]);
     }

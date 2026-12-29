@@ -299,30 +299,35 @@ fn child_failure(
         Ok(stderr) if stderr.reports_stage(child::MISSING_STAGE) => {
             return crate::route::credential::missing(home).with_cause(error);
         }
-        Ok(stderr) if stderr.reports_stage(child::UNREADABLE_STAGE) => {
-            return se_core::scope::unreadable(
-                crate::route::credential::SUBJECT,
-                &String::from_utf8_lossy(&stderr.bytes),
-            )
-            .with_committed(se_types::ErrorCommitted::No)
-            .with_cause(error);
-        }
         Ok(stderr) if stderr.reports_stage(child::CONFIGURATION_CHANGED_STAGE) => {
             return child::configuration_changed().with_cause(error);
         }
-        Ok(stderr) => (
-            format!(
-                "child startup stderr (complete={}, truncated={}, read_failure={:?}): {}",
-                stderr.complete,
-                stderr.truncated,
-                stderr.failure,
-                String::from_utf8_lossy(&stderr.bytes),
-            ),
-            stderr.bytes.is_empty()
-                && !stderr.truncated
-                && stderr.failure.is_none()
-                && !stderr.complete,
-        ),
+        Ok(stderr) => {
+            if let Some(mut reason) = stderr.stage_payload(child::UNREADABLE_STAGE) {
+                if !stderr.complete || stderr.truncated || stderr.failure.is_some() {
+                    reason.push_str(&format!(
+                        " (startup stderr complete={}, truncated={}, read_failure={:?})",
+                        stderr.complete, stderr.truncated, stderr.failure,
+                    ));
+                }
+                return se_core::scope::unreadable(crate::route::credential::SUBJECT, &reason)
+                    .with_committed(se_types::ErrorCommitted::No)
+                    .with_cause(error);
+            }
+            (
+                format!(
+                    "child startup stderr (complete={}, truncated={}, read_failure={:?}): {}",
+                    stderr.complete,
+                    stderr.truncated,
+                    stderr.failure,
+                    String::from_utf8_lossy(&stderr.bytes),
+                ),
+                stderr.bytes.is_empty()
+                    && !stderr.truncated
+                    && stderr.failure.is_none()
+                    && !stderr.complete,
+            )
+        }
         Err(failure) => (
             format!("child startup stderr unreadable: {failure:?}"),
             false,

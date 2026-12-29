@@ -2,7 +2,7 @@
 //! stop protocol. No connection failure permits a direct-write fallback.
 use super::{admit::Caller, execute, files::Files};
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-use super::{process, status};
+use super::{credential, process, status};
 use crate::bootstrap::Bootstrap;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use crate::config::Origin;
@@ -47,28 +47,7 @@ pub fn up(
         endpoint_recovery,
         process,
         started,
-    } = rendezvous(
-        cx,
-        files,
-        &mut options,
-        &bound,
-        input.migration(),
-        diagnostic,
-    )
-    .map_err(|error| {
-        if credential_refusal(&error) {
-            return error;
-        }
-        // A detached host reports its refusal as text. If the store's schema
-        // is why, answer with the typed refusal the check before it gives.
-        match super::inspection::check_start(&input, &cx.home) {
-            Err(refusal) if matches!(refusal.code(), Code::NeedsMigration | Code::StoreTooNew) => {
-                refusal.with_cause(error)
-            }
-            Err(other) => super::inspection::leaving(error, other),
-            Ok(()) => error,
-        }
-    })?;
+    } = rendezvous(cx, files, &mut options, &bound, &input, diagnostic)?;
     #[cfg(feature = "remote")]
     if let Some(notice) = se_host::remote::startup_notice(files, &cx.home)? {
         diagnostic(&notice).map_err(|error| {
@@ -90,10 +69,27 @@ pub fn up(
     .into())
 }
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-fn credential_refusal(error: &SeError) -> bool {
-    error.code() == Code::CredentialMissing
-        || matches!(error.body.detail(), se_types::Detail::SourceUnreadable(detail)
-            if detail.subject == super::credential::SUBJECT && error.committed() == se_types::ErrorCommitted::No)
+fn rendezvous_error(
+    started: bool,
+    error: SeError,
+    input: &RuntimeUp,
+    home: &std::path::Path,
+) -> SeError {
+    // Ownership was committed even if authentication or a later retry failed.
+    if started {
+        return super::setup::after_prior_write(error);
+    }
+    if credential::refusal(&error).is_some() {
+        return error;
+    }
+    // Recover the typed schema refusal when the child reported it as text.
+    match super::inspection::check_start(input, home) {
+        Err(refusal) if matches!(refusal.code(), Code::NeedsMigration | Code::StoreTooNew) => {
+            refusal.with_cause(error)
+        }
+        Err(other) => super::inspection::leaving(error, other),
+        Ok(()) => error,
+    }
 }
 
 /// The authenticated host `se up` reports.
@@ -112,7 +108,7 @@ fn rendezvous(
     files: &Files,
     options: &mut se_host::client::ClientOptions,
     bound: &Deadline,
-    migration: se_store::MigrationPolicy,
+    input: &RuntimeUp,
     diagnostic: &mut dyn FnMut(&str) -> std::io::Result<()>,
 ) -> Result<Rendezvoused> {
     let mut recovery = None;
@@ -124,7 +120,7 @@ fn rendezvous(
             files,
             bound,
             diagnostic,
-            crate::runtime::host::StartupOrigin::Explicit(migration),
+            crate::runtime::host::StartupOrigin::Explicit(input.migration()),
             &mut recovery,
         )?;
         started |= host.started;
@@ -146,8 +142,10 @@ fn rendezvous(
             Err(error) => return Err(error),
         }
     })();
-    let (endpoint, process) =
-        result.map_err(|error| discovery::after_recovery(cx, recovery.as_ref(), error))?;
+    let (endpoint, process) = result.map_err(|error| {
+        let error = discovery::after_recovery(cx, recovery.as_ref(), error);
+        rendezvous_error(started, error, input, &cx.home)
+    })?;
     Ok(Rendezvoused {
         endpoint,
         process,
@@ -632,4 +630,22 @@ fn shutdown_fact(fact: &se_host::client::endpoint::RuntimeStopFact) -> &'static 
         Fact::ResourcesClosed => "service resources closed",
         Fact::LeaseReleased => "service lock released",
     }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
+#[test]
+fn missing_credential_after_detached_start_cannot_claim_no_commit() -> Result<()> {
+    use se_types::ErrorCommitted;
+    let home = std::path::Path::new("test-home");
+    let input = RuntimeUp {
+        foreground: false,
+        no_migrate: false,
+        idempotency_key: se_types::IdempotencyKey::new("startup-test")?,
+    };
+    for (started, expected) in [(false, ErrorCommitted::No), (true, ErrorCommitted::Unknown)] {
+        let error = rendezvous_error(started, credential::missing(home), &input, home);
+        assert_eq!(error.code(), Code::CredentialMissing);
+        assert_eq!(error.committed(), expected);
+    }
+    Ok(())
 }
