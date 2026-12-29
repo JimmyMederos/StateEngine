@@ -572,8 +572,29 @@ mod tests {
         })
     }
 
+    fn sample_stop_batch(
+        admission: se_store::Admission,
+        key: &IdempotencyKey,
+    ) -> se_store::AtomicBatch {
+        se_store::AtomicBatch {
+            expected_incarnation: 0,
+            admission,
+            request: Some(se_store::RequestIdentity {
+                key: key.clone(),
+                intent: se_store::IntentDigest {
+                    operation: "agent.stop",
+                    codec_version: 1,
+                    sha256: [0; 32],
+                },
+            }),
+            events: Vec::new(),
+            import_checkpoint: None,
+            delegated: None,
+        }
+    }
+
     #[test]
-    fn deadline_expiry_after_planning_returns_before_submit_and_releases_latch()
+    fn post_planning_cancellation_returns_before_submit_and_releases_live_latch()
     -> crate::runtime::test_support::Check {
         let f = crate::process::live_work::tests::rooted_agent()?;
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -585,50 +606,72 @@ mod tests {
                 LaunchCoordinator::open(&host, coordinator_options()?, &bound()?).await?;
             let admission = coordinator.owner_project_admission(&f.project);
             let mut work = sample_commit_work(&f, admission.clone())?;
-            let key = IdempotencyKey::new("deadline-after-plan")?;
+            let key = IdempotencyKey::new("cancel-after-plan")?;
+            let batch_key = key.clone();
             let planned_ok = Arc::new(AtomicBool::new(false));
             let planned_flag = Arc::clone(&planned_ok);
-            let short = Deadline::new(Duration::from_millis(25), Arc::new(AtomicBool::new(false)))?;
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let cancel_tx = Arc::clone(&cancelled);
+            let deadline = Deadline::new(Duration::from_secs(5), cancelled)?;
+
+            // Arm the real latch guard BEFORE entering commit_fenced_phased.
+            let (latch, mut guard) = armed_test_latch();
             let res = coordinator
                 .store
-                .commit_fenced_phased(admission, &short, &None, move |_kernel, cx| {
-                    std::thread::sleep(Duration::from_millis(60));
+                .commit_fenced_phased(admission, &deadline, &None, move |_kernel, cx| {
+                    let batch = sample_stop_batch(cx.admission.clone(), &batch_key);
                     planned_flag.store(true, Ordering::Release);
-                    Ok(se_store::AtomicBatch {
-                        expected_incarnation: 0,
-                        admission: cx.admission.clone(),
-                        request: None,
-                        events: Vec::new(),
-                        import_checkpoint: None,
-                        delegated: None,
-                    })
+                    // Cancel deterministically right before returning Ok(batch).
+                    cancel_tx.store(true, Ordering::Release);
+                    Ok(batch)
                 })
                 .await;
-            let err = match res {
-                Err(FencedCommitError::BeforeSubmit(err)) => err,
-                Err(FencedCommitError::AfterSubmit(err)) => {
-                    return Err(format!("expected BeforeSubmit, got AfterSubmit({err})").into());
-                }
-                Ok(_) => return Err("expired deadline must not commit".into()),
-            };
-            assert_eq!(err.code(), Code::DeadlineExceeded);
-            // Wait briefly for the blocking closure thread to finish storing planned_ok.
-            for _ in 0..20 {
-                if planned_ok.load(Ordering::Acquire) {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
             assert!(planned_ok.load(Ordering::Acquire));
-
-            let (latch, mut guard) = armed_test_latch();
-            let outcome = finish_stop_commit_result::<(), _>(
-                &mut work,
-                Some(key),
-                true,
-                &mut guard,
-                Err(FencedCommitError::BeforeSubmit(err)),
+            assert!(
+                matches!(&res, Err(FencedCommitError::BeforeSubmit(err)) if err.code() == Code::Cancelled),
+                "expected BeforeSubmit(Cancelled)"
             );
+            let outcome = finish_stop_commit_result(&mut work, Some(key), true, &mut guard, res);
+            drop(guard);
+            assert!(matches!(outcome, Err(StopOutcomeError::Execution(_))));
+            assert!(!latch.load(Ordering::Acquire));
+            assert!(work.custody.key.is_none());
+
+            assert!(coordinator.shutdown(&bound()?).await?.complete);
+            drop(coordinator);
+            release_host(&f, host).await
+        })
+    }
+
+    #[test]
+    fn submit_admit_owned_cancellation_returns_before_submit_and_releases_live_latch()
+    -> crate::runtime::test_support::Check {
+        let f = crate::process::live_work::tests::rooted_agent()?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        rt.block_on(async {
+            let host = prepared_host(&f, &rt).await?;
+            let coordinator =
+                LaunchCoordinator::open(&host, coordinator_options()?, &bound()?).await?;
+            let admission = coordinator.owner_project_admission(&f.project);
+            let mut work = sample_commit_work(&f, admission.clone())?;
+            let key = IdempotencyKey::new("cancel-before-admit-owned")?;
+            let batch = sample_stop_batch(admission, &key);
+            let cancelled = Arc::new(AtomicBool::new(true));
+            let deadline = Deadline::new(Duration::from_secs(5), cancelled)?;
+
+            // Arm the real latch guard BEFORE entering submit_lifecycle_fenced_phased -> admit_owned.
+            let (latch, mut guard) = armed_test_latch();
+            let res = coordinator
+                .store
+                .submit_lifecycle_fenced_phased(batch, &deadline, None, None)
+                .await;
+            assert!(
+                matches!(&res, Err(FencedCommitError::BeforeSubmit(err)) if err.code() == Code::Cancelled),
+                "expected BeforeSubmit(Cancelled) from WriterEnv::lifecycle_phased admit_owned"
+            );
+            let outcome = finish_stop_commit_result(&mut work, Some(key), true, &mut guard, res);
             drop(guard);
             assert!(matches!(outcome, Err(StopOutcomeError::Execution(_))));
             assert!(!latch.load(Ordering::Acquire));

@@ -236,7 +236,7 @@ impl Store {
             .await
             .map_err(FencedCommitError::into_error)
     }
-    async fn submit_lifecycle_fenced_phased(
+    pub(crate) async fn submit_lifecycle_fenced_phased(
         &self,
         batch: AtomicBatch,
         deadline: &Deadline,
@@ -249,15 +249,11 @@ impl Store {
                 "a retained phase request key is required",
             ))
         })?;
-        deadline
-            .remaining()
-            .map_err(FencedCommitError::BeforeSubmit)?;
         let identity =
             super::WriteIdentity::request(request.intent.operation, Some(request.key.clone()));
         self.writer_env()
-            .lifecycle(batch, identity, deadline, permit, policy_fence)
+            .lifecycle_phased(batch, identity, deadline, permit, policy_fence)
             .await
-            .map_err(FencedCommitError::AfterSubmit)
     }
     /// Capture uses the store's immutable session/provider/native-turn identity,
     /// with the original event IDs retained across an uncertain submission.
