@@ -572,25 +572,24 @@ mod tests {
         })
     }
 
-    fn sample_stop_batch(
+    async fn read_agent_head(
+        coordinator: &LaunchCoordinator,
         admission: se_store::Admission,
-        key: &IdempotencyKey,
-    ) -> se_store::AtomicBatch {
-        se_store::AtomicBatch {
-            expected_incarnation: 0,
-            admission,
-            request: Some(se_store::RequestIdentity {
-                key: key.clone(),
-                intent: se_store::IntentDigest {
-                    operation: "agent.stop",
-                    codec_version: 1,
-                    sha256: [0; 32],
-                },
-            }),
-            events: Vec::new(),
-            import_checkpoint: None,
-            delegated: None,
-        }
+        agent_id: AgentId,
+    ) -> Result<ProjectionRecord> {
+        coordinator
+            .store
+            .read(admission, &bound()?, move |cx| {
+                se_core::scope::require_present(
+                    cx.read
+                        .control_target(agent_id)
+                        .map_err(|e| se_core::store_error::store_error(&e))?,
+                    "test control target",
+                    "none",
+                )
+                .map(|target| target.principal)
+            })
+            .await
     }
 
     #[test]
@@ -606,6 +605,8 @@ mod tests {
                 LaunchCoordinator::open(&host, coordinator_options()?, &bound()?).await?;
             let admission = coordinator.owner_project_admission(&f.project);
             let mut work = sample_commit_work(&f, admission.clone())?;
+            let previous = read_agent_head(&coordinator, admission.clone(), f.a.clone()).await?;
+            let identity = sample_identity(&work);
             let key = IdempotencyKey::new("cancel-after-plan")?;
             let batch_key = key.clone();
             let planned_ok = Arc::new(AtomicBool::new(false));
@@ -618,8 +619,20 @@ mod tests {
             let (latch, mut guard) = armed_test_latch();
             let res = coordinator
                 .store
-                .commit_fenced_phased(admission, &deadline, &None, move |_kernel, cx| {
-                    let batch = sample_stop_batch(cx.admission.clone(), &batch_key);
+                .commit_fenced_phased(admission, &deadline, &None, move |kernel, cx| {
+                    let batch = process_commit::advance(
+                        kernel,
+                        process_commit::ProcessChange {
+                            request: batch_key,
+                            phase: "stop-requested",
+                            previous,
+                            identity,
+                            edge: (ProcessState::Running, ProcessState::StopRequested),
+                        },
+                        cx,
+                    )?;
+                    assert!(!batch.events.is_empty());
+                    assert!(batch.request.is_some());
                     planned_flag.store(true, Ordering::Release);
                     // Cancel deterministically right before returning Ok(batch).
                     cancel_tx.store(true, Ordering::Release);
@@ -656,18 +669,56 @@ mod tests {
                 LaunchCoordinator::open(&host, coordinator_options()?, &bound()?).await?;
             let admission = coordinator.owner_project_admission(&f.project);
             let mut work = sample_commit_work(&f, admission.clone())?;
-            let key = IdempotencyKey::new("cancel-before-admit-owned")?;
-            let batch = sample_stop_batch(admission, &key);
+            let previous = read_agent_head(&coordinator, admission.clone(), f.a.clone()).await?;
+            let identity = sample_identity(&work);
+            let key = IdempotencyKey::new("cancel-in-admit-owned")?;
+            let batch_key = key.clone();
+            let batch = coordinator
+                .store
+                .plan(admission, &bound()?, None, move |kernel, cx| {
+                    process_commit::advance(
+                        kernel,
+                        process_commit::ProcessChange {
+                            request: batch_key,
+                            phase: "stop-requested",
+                            previous,
+                            identity,
+                            edge: (ProcessState::Running, ProcessState::StopRequested),
+                        },
+                        cx,
+                    )
+                })
+                .await?;
+            assert!(!batch.events.is_empty());
+            assert!(batch.request.is_some());
+
+            // Saturate all foreground pool permits so submit_lifecycle_fenced_phased blocks
+            // inside WriterEnv::lifecycle_phased -> pool.admit_owned with a live deadline.
+            let slots = coordinator.store.pool.foreground_admission();
+            let available = slots.available_permits();
+            assert!(available > 0);
+            let held = slots
+                .acquire_many_owned(u32::try_from(available)?)
+                .await?;
+
             let cancelled = Arc::new(AtomicBool::new(false));
             let deadline = Deadline::new(Duration::from_secs(5), Arc::clone(&cancelled))?;
-            cancelled.store(true, Ordering::Release);
-
-            // Arm the real latch guard BEFORE entering submit_lifecycle_fenced_phased -> admit_owned.
             let (latch, mut guard) = armed_test_latch();
-            let res = coordinator
+            let fut = coordinator
                 .store
-                .submit_lifecycle_fenced_phased(batch, &deadline, None, None)
-                .await;
+                .submit_lifecycle_fenced_phased(batch, &deadline, None, None);
+            tokio::pin!(fut);
+            tokio::select! {
+                biased;
+                outcome = &mut fut => {
+                    return Err(format!("expected Poll::Pending inside admit_owned, got {}", outcome.is_ok()).into());
+                }
+                () = tokio::task::yield_now() => {}
+            }
+            // Now cancel while parked in admit_owned and release held slots to wake immediately.
+            cancelled.store(true, Ordering::Release);
+            drop(held);
+            let res = fut.await;
             assert!(
                 matches!(&res, Err(FencedCommitError::BeforeSubmit(err)) if err.code() == Code::Cancelled),
                 "expected BeforeSubmit(Cancelled) from WriterEnv::lifecycle_phased admit_owned"
