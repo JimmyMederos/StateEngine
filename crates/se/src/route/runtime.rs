@@ -56,6 +56,9 @@ pub fn up(
         diagnostic,
     )
     .map_err(|error| {
+        if credential_refusal(&error) {
+            return error;
+        }
         // A detached host reports its refusal as text. If the store's schema
         // is why, answer with the typed refusal the check before it gives.
         match super::inspection::check_start(&input, &cx.home) {
@@ -86,6 +89,13 @@ pub fn up(
     }
     .into())
 }
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn credential_refusal(error: &SeError) -> bool {
+    error.code() == Code::CredentialMissing
+        || matches!(error.body.detail(), se_types::Detail::SourceUnreadable(detail)
+            if detail.subject == super::credential::SUBJECT && error.committed() == se_types::ErrorCommitted::No)
+}
+
 /// The authenticated host `se up` reports.
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 struct Rendezvoused {
@@ -186,6 +196,8 @@ pub fn foreground(
         }
         se_host::EndpointRoute::Start { recovery } => recovery,
     };
+    super::credential::check_start(&files)
+        .map_err(|error| discovery::after_recovery(cx, recovery.as_ref(), error))?;
     let configuration = match &cx.config.origin {
         Origin::File(path) => path.clone(),
         Origin::BuiltIn => cx.home.join("config.toml"),

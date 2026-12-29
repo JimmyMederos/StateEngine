@@ -461,6 +461,33 @@ fn parse_without_temp_fixture(
     }))
 }
 
+fn child_refuses_missing_credential(f: &Fixture, machine: &MachineId) -> Check {
+    // Bypass the public preflight to exercise the authenticated child's own
+    // check, as if the credential vanished between the two processes.
+    let refused = host::start(
+        &f.options.state_directory,
+        &f.options.state_directory.join("config.toml"),
+        machine.clone(),
+        &bound()?,
+    )
+    .err()
+    .ok_or("detached child started without a machine credential")?;
+    assert!(refused.child.is_some(), "{refused:?}");
+    assert_eq!(
+        refused.error.code(),
+        se_types::Code::CredentialMissing,
+        "{refused:?}"
+    );
+    assert_eq!(refused.error.committed(), se_types::ErrorCommitted::No);
+    assert!(
+        !f.options
+            .state_directory
+            .join("endpoint.json")
+            .try_exists()?
+    );
+    Ok(())
+}
+
 /// Protects: a caller without TEMP, TMP or TMPDIR still launches a native host that commits its owner message using product-owned temporary storage.
 pub fn without_temp_client(args: &[std::ffi::OsString]) -> Check {
     let f = parse_without_temp_fixture(args)?;
@@ -468,6 +495,7 @@ pub fn without_temp_client(args: &[std::ffi::OsString]) -> Check {
     seed_owner_principal(&f)?;
     let machine = route::identity::ensure_machine_identity(&f.options.state_directory)?;
     let before = std::fs::read(f.options.state_directory.join("machine.json"))?;
+    child_refuses_missing_credential(&f, &machine)?;
     let credential = secret()?;
     publish(&f, "credential", credential.expose())?;
     let ready: host::StartedHost = match host::start(

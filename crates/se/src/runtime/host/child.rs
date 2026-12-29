@@ -1,4 +1,5 @@
 use super::*;
+use crate::route::{credential, files::Files};
 use se_config::config_policy::ConfigFile;
 use se_types::{HostEpoch, HostGeneration, NativePath, ProcessFields, ProcessInstance, Sha256};
 use sha2::{Digest, Sha256 as Hasher};
@@ -6,6 +7,9 @@ use std::{
     num::{NonZeroU16, NonZeroU32},
     path::PathBuf,
 };
+
+pub(super) const MISSING_STAGE: &str = "machine credential missing";
+pub(super) const UNREADABLE_STAGE: &str = "machine credential unreadable";
 
 pub(super) fn receive(guard: se_proc::RuntimeBootstrap) -> Result<u8> {
     // An uncommitted native guard exits the process when dropped. Keep it in
@@ -18,14 +22,17 @@ pub(super) fn receive(guard: se_proc::RuntimeBootstrap) -> Result<u8> {
             Ok(remedy) => format!("{error}\n  fix: {}", remedy.text),
             Err(render_error) => format!("{error}\n  remedy unreadable: {render_error}"),
         };
-        let changed = matches!(
-            error.body.detail(),
-            se_types::Detail::StateConflict(conflict) if conflict.subject == "host configuration"
-        );
-        let stage = if changed {
-            CONFIGURATION_CHANGED_STAGE
-        } else {
-            "host preparation"
+        let stage = match error.body.detail() {
+            se_types::Detail::CredentialMissing(_) => MISSING_STAGE,
+            se_types::Detail::SourceUnreadable(detail) if detail.subject == credential::SUBJECT => {
+                UNREADABLE_STAGE
+            }
+            se_types::Detail::StateConflict(conflict)
+                if conflict.subject == "host configuration" =>
+            {
+                CONFIGURATION_CHANGED_STAGE
+            }
+            _ => "host preparation",
         };
         bootstrap
             .report_startup_failure(stage, &diagnostic)
@@ -162,6 +169,16 @@ struct ServeRequest {
     selection: Option<String>,
 }
 
+// Reopen under native custody because the starter may have checked a
+// credential that disappeared before the standalone host took over.
+fn check_credential(home: &std::path::Path) -> Result<()> {
+    let files = Files::open(home).map_err(|error| {
+        se_core::scope::unreadable(credential::SUBJECT, &error.to_string())
+            .with_committed(se_types::ErrorCommitted::No)
+    })?;
+    credential::check_start(&files)
+}
+
 fn serve(
     request: ServeRequest,
     guard: &mut Option<se_proc::RuntimeBootstrap>,
@@ -178,6 +195,7 @@ fn serve(
         instance,
         selection,
     } = request;
+    check_credential(&home)?;
     let mut phases = super::startup_log::StartupLog::success_phases(&home);
     note(&mut phases, "Host process preparation started");
     #[cfg(windows)]

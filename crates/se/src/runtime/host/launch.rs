@@ -87,6 +87,7 @@ fn start_recorded(
     log.note("Waiting for the detached runtime's authenticated native startup handshake");
     let mut launched = NativeProcessRuntime::spawn_runtime(spec).map_err(|failure| {
         startup_failure(
+            home,
             native_startup_error(failure.error),
             failure.remaining,
             bound,
@@ -103,17 +104,18 @@ fn start_recorded(
         .and_then(|()| read_published_endpoint(&files, &launched.identity, generation, bound));
     let endpoint = match published {
         Ok(endpoint) => endpoint,
-        Err(error) => return Err(startup_failure(error, Some(launched.child), bound)),
+        Err(error) => return Err(startup_failure(home, error, Some(launched.child), bound)),
     };
     log.note("Authenticating the published runtime endpoint");
     let proof = authenticate_endpoint(home, &endpoint, bound, nonce, launched.identity, instance);
     let proof = match proof {
         Ok(proof) => proof,
-        Err(error) => return Err(startup_failure(error, Some(launched.child), bound)),
+        Err(error) => return Err(startup_failure(home, error, Some(launched.child), bound)),
     };
     log.note("Waiting for the runtime ownership commit");
     let ready = NativeProcessRuntime::commit_runtime(launched.child, proof).map_err(|failure| {
         startup_failure(
+            home,
             native_startup_error(failure.error),
             Some(failure.child),
             bound,
@@ -269,66 +271,81 @@ fn authenticate_endpoint(
     })
 }
 fn startup_failure(
+    home: &Path,
     error: SeError,
     child: Option<RuntimeChild>,
     bound: &se_host::client::lease::Deadline,
 ) -> Box<StartupFailure> {
-    let error = match child.as_ref() {
-        Some(child) => {
-            // Diagnostics never extend the original startup bound or hold an
-            // ambiguous live child open while waiting for its eventual EOF.
-            let until = bound
-                .at()
-                .min(std::time::Instant::now() + Duration::from_millis(100));
-            let (observed, no_reported_failure, changed) = match child.startup_stderr(until) {
-                Ok(stderr) => (
-                    format!(
-                        "child startup stderr (complete={}, truncated={}, read_failure={:?}): {}",
-                        stderr.complete,
-                        stderr.truncated,
-                        stderr.failure,
-                        String::from_utf8_lossy(&stderr.bytes),
-                    ),
-                    stderr.bytes.is_empty()
-                        && !stderr.truncated
-                        && stderr.failure.is_none()
-                        && !stderr.complete,
-                    stderr.reports_stage(super::child::CONFIGURATION_CHANGED_STAGE),
-                ),
-                Err(failure) => (
-                    format!("child startup stderr unreadable: {failure:?}"),
-                    false,
-                    false,
-                ),
-            };
-            // The child's typed configuration conflict keeps its kind and remedy;
-            // only its framed stage decides that, never text inside a refusal.
-            if changed {
-                super::child::configuration_changed().with_cause(error)
-            } else {
-                let timed_out = matches!(
-                    error.code(),
-                    se_types::Code::DeadlineExceeded | se_types::Code::RuntimeStartPending
-                );
-                let diagnostic = se_core::scope::unreadable_with(
-                    "runtime startup",
-                    &format!("{error}; {observed}"),
-                    "Inspect the startup log and run `se doctor` before retrying.",
-                )
-                .with_cause(error);
-                if timed_out && no_reported_failure {
-                    SeError::new(se_types::Detail::RuntimeStartPending(
-                        se_types::details::RuntimeStartPending { waited_ms: 0 },
-                    ))
-                    .with_cause(diagnostic)
-                } else {
-                    diagnostic
-                }
-            }
-        }
+    let error = match &child {
+        Some(runtime) => child_failure(home, runtime, error, bound),
         None => error,
     };
     Box::new(StartupFailure { error, child })
+}
+
+fn child_failure(
+    home: &Path,
+    runtime: &RuntimeChild,
+    error: SeError,
+    bound: &se_host::client::lease::Deadline,
+) -> SeError {
+    // Diagnostics never extend the original startup bound or hold an
+    // ambiguous live child open while waiting for its eventual EOF.
+    let until = bound
+        .at()
+        .min(std::time::Instant::now() + Duration::from_millis(100));
+    // Trust only a framed stage, never text within a diagnostic.
+    let (observed, no_reported_failure) = match runtime.startup_stderr(until) {
+        Ok(stderr) if stderr.reports_stage(child::MISSING_STAGE) => {
+            return crate::route::credential::missing(home).with_cause(error);
+        }
+        Ok(stderr) if stderr.reports_stage(child::UNREADABLE_STAGE) => {
+            return se_core::scope::unreadable(
+                crate::route::credential::SUBJECT,
+                &String::from_utf8_lossy(&stderr.bytes),
+            )
+            .with_committed(se_types::ErrorCommitted::No)
+            .with_cause(error);
+        }
+        Ok(stderr) if stderr.reports_stage(child::CONFIGURATION_CHANGED_STAGE) => {
+            return child::configuration_changed().with_cause(error);
+        }
+        Ok(stderr) => (
+            format!(
+                "child startup stderr (complete={}, truncated={}, read_failure={:?}): {}",
+                stderr.complete,
+                stderr.truncated,
+                stderr.failure,
+                String::from_utf8_lossy(&stderr.bytes),
+            ),
+            stderr.bytes.is_empty()
+                && !stderr.truncated
+                && stderr.failure.is_none()
+                && !stderr.complete,
+        ),
+        Err(failure) => (
+            format!("child startup stderr unreadable: {failure:?}"),
+            false,
+        ),
+    };
+    let timed_out = matches!(
+        error.code(),
+        se_types::Code::DeadlineExceeded | se_types::Code::RuntimeStartPending
+    );
+    let diagnostic = se_core::scope::unreadable_with(
+        "runtime startup",
+        &format!("{error}; {observed}"),
+        "Inspect the startup log and run `se doctor` before retrying.",
+    )
+    .with_cause(error);
+    if timed_out && no_reported_failure {
+        SeError::new(se_types::Detail::RuntimeStartPending(
+            se_types::details::RuntimeStartPending { waited_ms: 0 },
+        ))
+        .with_cause(diagnostic)
+    } else {
+        diagnostic
+    }
 }
 fn native_startup_error(error: se_proc::ProcError) -> SeError {
     if error.code == se_proc::ProcErrorCode::LaunchTimedOut {

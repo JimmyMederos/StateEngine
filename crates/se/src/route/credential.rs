@@ -2,17 +2,18 @@
 //! environment, and all read buffers become zeroizing Secret values immediately.
 use super::files::Files;
 use se_core::{scope, store_error::store_error};
-use se_types::{Read, Result, Secret};
+use se_types::{Detail, ErrorCommitted, Read, Result, SeError, Secret, details};
 use sha2::{Digest, Sha256};
 use std::io::{Read as _, Write as _};
 const FILE: &str = "credential";
+pub(crate) const SUBJECT: &str = "protected machine credential";
 
 pub fn read(files: &Files) -> Result<Read<Secret>> {
     let path = files.0.root().join(FILE);
     let Some(file) = files
         .0
         .readback(&path)
-        .map_err(|error| scope::unreadable("protected machine credential", &error.to_string()))?
+        .map_err(|error| scope::unreadable(SUBJECT, &error.to_string()))?
     else {
         return Ok(Read::Absent {
             checked: format!("native protected credential absence at {}", path.display()),
@@ -22,62 +23,64 @@ pub fn read(files: &Files) -> Result<Read<Secret>> {
     let again = files
         .0
         .readback(&path)
-        .map_err(|error| scope::unreadable("protected machine credential", &error.to_string()))?
-        .ok_or_else(|| {
-            scope::unreadable(
-                "protected machine credential",
-                "credential disappeared during readback",
-            )
-        })?;
+        .map_err(|error| scope::unreadable(SUBJECT, &error.to_string()))?
+        .ok_or_else(|| scope::unreadable(SUBJECT, "credential disappeared during readback"))?;
     if read_bytes(again)?.expose() != secret.expose() {
         return Err(scope::unreadable(
-            "protected machine credential",
+            SUBJECT,
             "credential changed during independent readback",
         ));
     }
     Ok(Read::Present { value: secret })
 }
 fn read_bytes(file: std::fs::File) -> Result<Secret> {
-    let mut bytes = Vec::new();
+    // Leave room for the overlength probe without reallocating secret bytes.
+    let mut bytes = Vec::with_capacity(34);
     let result = file.take(33).read_to_end(&mut bytes);
     // Wrap even partial failed reads before branching so every retained secret
     // byte is zeroized on both success and error paths.
     let secret = Secret::new(bytes);
     if let Err(error) = result {
         drop(secret);
-        return Err(scope::unreadable(
-            "protected machine credential",
-            &error.to_string(),
-        ));
+        return Err(scope::unreadable(SUBJECT, &error.to_string()));
     }
     let secret = secret.map_err(|_| {
         scope::unreadable(
-            "protected machine credential",
+            SUBJECT,
             "credential is empty or malformed; explicit rotation is required",
         )
     })?;
     if secret.expose().len() != 32 {
         return Err(scope::unreadable(
-            "protected machine credential",
+            SUBJECT,
             "credential must contain exactly 32 protected bytes; explicit rotation is required to replace a corrupt credential",
         ));
     }
     Ok(secret)
 }
+pub(crate) fn missing(home: &std::path::Path) -> SeError {
+    SeError::new(Detail::CredentialMissing(details::CredentialMissing {
+        home: home.display().to_string(),
+    }))
+}
+
 pub fn require(files: &Files) -> Result<Secret> {
     match read(files)? {
         Read::Present { value } => Ok(value),
-        Read::Absent { .. } => Err(scope::unreadable(
-            "protected machine credential",
-            "credential is missing; initialize a new home or use explicit credential recovery/rotation for an existing installation",
-        )),
-        other => scope::require_present(
-            other,
-            "protected machine credential",
-            "Restore access to the original protected credential in this data home; do not replace it or generate a new credential.",
-        ),
+        Read::Absent { .. } => Err(missing(files.0.root())),
+        Read::Unreadable { reason, .. } => Err(scope::unreadable(SUBJECT, &reason)),
+        Read::Unknown { what } => Err(scope::unreadable(SUBJECT, &what)),
     }
 }
+
+/// The owner must be able to stop any new standalone host. Discard the
+/// checked secret here so it never crosses the launch boundary.
+pub(crate) fn check_start(files: &Files) -> Result<()> {
+    require(files)
+        .map(drop)
+        .map_err(|error| error.with_committed(ErrorCommitted::No))
+}
+
 /// Only authorized initial setup calls this after establishing that no initialized
 /// owner exists. Startup and ordinary retry paths call `require`, never regenerate.
 pub fn initialize(files: &Files) -> Result<Secret> {
@@ -94,7 +97,7 @@ pub(super) fn initialize_before_publish(
         other => {
             return scope::require_present(
                 other,
-                "protected machine credential",
+                SUBJECT,
                 "Restore access to the original protected credential in this data home; do not replace it or generate a new credential.",
             );
         }
@@ -124,10 +127,11 @@ pub(super) fn initialize_before_publish(
     match se_store::StateFiles::publish_no_replace(files, &staged.path, &files.0.root().join(FILE))
     {
         Ok(()) => {
-            let actual = require(files)?;
+            let actual =
+                require(files).map_err(|error| error.with_committed(ErrorCommitted::Unknown))?;
             if actual.expose() != secret.expose() {
                 return Err(scope::unreadable(
-                    "protected machine credential",
+                    SUBJECT,
                     "published bytes differ on independent readback",
                 ));
             }
