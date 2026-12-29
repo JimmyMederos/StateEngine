@@ -658,8 +658,9 @@ mod tests {
             let mut work = sample_commit_work(&f, admission.clone())?;
             let key = IdempotencyKey::new("cancel-before-admit-owned")?;
             let batch = sample_stop_batch(admission, &key);
-            let cancelled = Arc::new(AtomicBool::new(true));
-            let deadline = Deadline::new(Duration::from_secs(5), cancelled)?;
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let deadline = Deadline::new(Duration::from_secs(5), Arc::clone(&cancelled))?;
+            cancelled.store(true, Ordering::Release);
 
             // Arm the real latch guard BEFORE entering submit_lifecycle_fenced_phased -> admit_owned.
             let (latch, mut guard) = armed_test_latch();
