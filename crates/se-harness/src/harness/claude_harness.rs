@@ -447,6 +447,14 @@ impl AdapterBinding for Arc<Binding> {
             },
         }
     }
+    fn live_idle(&self) -> crate::harness::binding::LiveIdle {
+        if self.attended {
+            return crate::harness::binding::LiveIdle::Uncertain(
+                "attended terminal session activity cannot be verified as idle",
+            );
+        }
+        self.completion.live_idle()
+    }
     fn stop_policy(&self) -> StopPolicy {
         StopPolicy {
             native_window: self.attended,

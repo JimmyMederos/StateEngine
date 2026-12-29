@@ -318,6 +318,7 @@ fn exists(path: &Path) -> SeError {
         subject: "--output".into(),
         reason: format!("{} already exists", shown(path)),
         next_step: "Name a new file with --output; an existing one is never replaced.".into(),
+        stop_conflict: None,
     }))
     .with_committed(ErrorCommitted::No)
 }

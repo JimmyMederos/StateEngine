@@ -258,6 +258,7 @@ pub(super) fn after_retention(
         subject: directory.display().to_string(),
         reason: format!("Retained stale endpoint {} as {retained}; runtime preparation did not complete: {error}", directory.join("endpoint.json").display()),
         next_step: "Keep the retained endpoint record and retry se up for this same home; if another runtime is running, use se down first.".into(),
+        stop_conflict: None,
     })).with_cause(error)
 }
 fn busy(directory: &Path, reason: &str) -> SeError {
@@ -268,6 +269,7 @@ fn busy(directory: &Path, reason: &str) -> SeError {
             "Run se down for this data home ({}) before retrying se up; the live host's endpoint and files were preserved.",
             directory.display()
         ),
+        stop_conflict: None,
     }))
     .with_committed(ErrorCommitted::No)
 }

@@ -1,7 +1,9 @@
 //! Stop requests keep their exact admitted selection and continue after caller
 //! disconnect. One target's failure cannot suppress independent target results.
-use super::cold_stop::{already_stopped, empty_row, fill_embedded_retired, lifecycle_busy};
+use super::cold_stop::{already_stopped, empty_row, fill_embedded_retired};
 pub(super) use super::cold_stop::{fill_stopped, refusal_detail};
+use super::requests::ControlOutcome;
+use super::stop::outcome::{StopOutcomeError, finalize_stop_row, lock_timeout_error};
 use super::supervisor::Job;
 use super::*;
 use crate::client::lease::Deadline;
@@ -40,17 +42,17 @@ impl LaunchCoordinator {
         let intent=Sha256::digest(serde_json::to_vec(&serde_json::json!({"operation":"agent.stop","input":plan.input,"selector":plan.input.owner_agent,"all":plan.input.all,"release":plan.input.release,"scope":format!("{:?}",admission.scope)})).map_err(|e|error("stop request intent",e))?).into();
         let coordinator = Arc::downgrade(self);
         match self
-            .supervise_fenced(key, intent, fence, deadline, move |deadline, fence| {
+            .supervise_fenced_classified(key, intent, fence, deadline, move |deadline, fence| {
                 let coordinator = coordinator.clone();
                 let plan = plan.clone();
                 let admission = admission.clone();
                 async move {
-                    coordinator
+                    let (result, outcome) = coordinator
                         .upgrade()
                         .ok_or_else(|| error("stop retry", "the original host has retired"))?
-                        .stop_selected(plan, admission, fence, &deadline)
-                        .await
-                        .map(se_core::ops::AnyOutput::from)
+                        .stop_selected_classified(plan, admission, fence, &deadline)
+                        .await?;
+                    Ok((se_core::ops::AnyOutput::from(result), outcome))
                 }
             })
             .await?
@@ -64,11 +66,23 @@ impl LaunchCoordinator {
     }
     pub(super) async fn stop_selected(
         self: &Arc<Self>,
-        mut plan: StopPlan,
+        plan: StopPlan,
         admission: Admission,
         fence: crate::runtime::store::StopFence,
         deadline: &Deadline,
     ) -> Result<StopResult> {
+        Ok(self
+            .stop_selected_classified(plan, admission, fence, deadline)
+            .await?
+            .0)
+    }
+    pub(super) async fn stop_selected_classified(
+        self: &Arc<Self>,
+        mut plan: StopPlan,
+        admission: Admission,
+        fence: crate::runtime::store::StopFence,
+        deadline: &Deadline,
+    ) -> Result<(StopResult, ControlOutcome)> {
         let selection_failures = if plan.input.all && plan.targets.is_empty() {
             let projects = std::mem::take(&mut plan.projects);
             self.select_all(projects, &mut plan.targets, &admission, deadline)
@@ -79,11 +93,12 @@ impl LaunchCoordinator {
         self.refuse_foreign_work(&plan.targets, &admission, deadline)
             .await?;
         let mut stops = Vec::with_capacity(plan.targets.len());
+        let mut any_mutated = false;
         for target in plan.targets {
             let mut admitted = admission.clone();
             admitted.scope = se_store::Scope::Project(target.target.project.id.clone());
-            stops.push(
-                self.stop_target(
+            let (row, mutated) = self
+                .stop_target(
                     target,
                     &plan.input.idempotency_key,
                     plan.input.release,
@@ -91,91 +106,117 @@ impl LaunchCoordinator {
                     &fence,
                     deadline,
                 )
-                .await?,
-            );
+                .await?;
+            any_mutated |= mutated;
+            stops.push(row);
         }
         let complete = selection_failures.is_empty()
             && stops
                 .iter()
                 .all(|row| matches!(row.result.as_str(), "stopped" | "already-stopped"));
+        let outcome = requests::classify_stop_outcome(complete, any_mutated, plan.input.all);
         if plan.input.all {
-            return Ok(StopResult {
-                idempotency_key: plan.input.idempotency_key,
-                receipt: "seat-stop/v1".into(),
-                scope: "all".into(),
-                result: if complete { "stopped" } else { "partial" }.into(),
-                complete,
-                event_id: None,
-                target: None,
-                method: None,
-                witness: None,
-                population: if selection_failures.is_empty() {
-                    None
-                } else {
-                    Some("unknown".into())
+            return Ok((
+                StopResult {
+                    idempotency_key: plan.input.idempotency_key,
+                    receipt: "seat-stop/v1".into(),
+                    scope: "all".into(),
+                    result: if complete { "stopped" } else { "partial" }.into(),
+                    complete,
+                    event_id: None,
+                    target: None,
+                    method: None,
+                    witness: None,
+                    population: if selection_failures.is_empty() {
+                        None
+                    } else {
+                        Some("unknown".into())
+                    },
+                    population_reason: if selection_failures.is_empty() {
+                        None
+                    } else {
+                        Some(selection_failures.join("; "))
+                    },
+                    ownership_release: None,
+                    remaining: None,
+                    enumeration: None,
+                    remaining_descendants: Vec::new(),
+                    capture: None,
+                    resume: None,
+                    stops: Some(stops),
                 },
-                population_reason: if selection_failures.is_empty() {
-                    None
-                } else {
-                    Some(selection_failures.join("; "))
-                },
-                ownership_release: None,
-                remaining: None,
-                enumeration: None,
-                remaining_descendants: Vec::new(),
-                capture: None,
-                resume: None,
-                stops: Some(stops),
-            });
+                outcome,
+            ));
         }
         let row = stops
             .pop()
             .ok_or_else(|| SeError::invalid("stop selection", "one resolved target"))?;
-        Ok(StopResult {
-            idempotency_key: plan.input.idempotency_key,
-            receipt: "seat-stop/v1".into(),
-            scope: "agent".into(),
-            result: row.result,
-            complete,
-            event_id: row.event_id,
-            target: Some(row.target),
-            method: row.method,
-            witness: Some(row.witness),
-            population: Some(row.population),
-            population_reason: row.population_reason,
-            ownership_release: row.ownership_release,
-            remaining: Some(row.remaining),
-            enumeration: Some(row.enumeration),
-            remaining_descendants: row.remaining_descendants,
-            capture: Some(row.capture),
-            resume: Some(row.resume),
-            stops: None,
-        })
+        Ok((
+            StopResult {
+                idempotency_key: plan.input.idempotency_key,
+                receipt: "seat-stop/v1".into(),
+                scope: "agent".into(),
+                result: row.result,
+                complete,
+                event_id: row.event_id,
+                target: Some(row.target),
+                method: row.method,
+                witness: Some(row.witness),
+                population: Some(row.population),
+                population_reason: row.population_reason,
+                ownership_release: row.ownership_release,
+                remaining: Some(row.remaining),
+                enumeration: Some(row.enumeration),
+                remaining_descendants: row.remaining_descendants,
+                capture: Some(row.capture),
+                resume: Some(row.resume),
+                stops: None,
+            },
+            outcome,
+        ))
     }
     /// Native effects run under this request's admission and fence; cleanup
     /// after the witnessed exit runs under the host's own cleanup custody.
     async fn stop_and_finish(
         &self,
+        ctx: &StopTargetCtx<'_>,
+        job: &Arc<Job>,
         work: &mut super::launch::Work,
-        key: &IdempotencyKey,
-        admission: Admission,
-        fence: &crate::runtime::store::StopFence,
         admitted_here: Option<se_types::EventId>,
-        deadline: &Deadline,
-    ) -> Result<()> {
-        work.custody.key = Some(key.clone());
-        work.admission = admission;
-        work.custody.fence = fence.clone();
+    ) -> std::result::Result<(), StopOutcomeError> {
+        let previous_key = work.custody.key.clone();
+        if !ctx.if_idle {
+            work.custody.key = Some(ctx.key.clone());
+        }
+        work.admission = ctx.admission.clone();
+        work.custody.fence = ctx.fence.clone();
         work.custody.admitted_here = admitted_here;
-        let witness = self.stop_native(work, deadline).await;
+        let witness = self
+            .stop_native_guarded(
+                work,
+                ctx.if_idle.then_some(job),
+                Some(ctx.key),
+                ctx.deadline,
+            )
+            .await;
         // Restore host custody on every outcome: a failed attempt must not
-        // leave its request admission or fence on the retained job.
+        // leave its request admission, fence, or pre-commit stop key on the job.
         work.custody.admitted_here = None;
         work.admission = work.cleanup_admission.clone();
         work.custody.fence = None;
-        let witness = witness?;
+        let witness = match witness {
+            Ok(witness) => witness,
+            Err(StopOutcomeError::Precondition(err)) => {
+                work.custody.key = previous_key;
+                return Err(StopOutcomeError::Precondition(err));
+            }
+            Err(err) => return Err(err),
+        };
+        work.custody.key = Some(ctx.key.clone());
         work.custody.record_witness(witness.clone());
-        self.finish(work, witness, deadline).await
+        self.finish(work, witness, ctx.deadline)
+            .await
+            .map_err(StopOutcomeError::from)
     }
     async fn stop_target(
         self: &Arc<Self>,
@@ -185,30 +226,43 @@ impl LaunchCoordinator {
         admission: Admission,
         fence: &crate::runtime::store::StopFence,
         deadline: &Deadline,
-    ) -> Result<AgentStopResult> {
+    ) -> Result<(AgentStopResult, bool)> {
         let ctx = StopTargetCtx {
             expected: target.expected.clone(),
             expected_session_id: target.expected_session_id.clone(),
+            if_idle: target.if_idle,
             key,
             release,
             admission,
             fence,
             deadline,
         };
+        let _idle_guards = ctx
+            .if_idle
+            .then(|| {
+                self.acquire_if_idle_guards(
+                    &target.target.project.id,
+                    &target.target.agent.id,
+                    ctx.expected_session_id.as_ref(),
+                )
+            })
+            .transpose()?;
         let retained = self.stop_job(&target);
         let mut row = empty_row(target, &self.options.home);
         let mut external = Vec::new();
+        let mut mutated = false;
         let result: std::result::Result<(), StopOutcomeError> = async {
             let Some(job) = self
-                .resolve_stop_job(&ctx, retained, &mut row, &mut external)
+                .resolve_stop_job(&ctx, retained, &mut row, &mut external, &mut mutated)
                 .await?
             else {
                 return Ok(());
             };
-            self.stop_resolved_job(&ctx, job, &mut row).await
+            self.stop_resolved_job(&ctx, job, &mut row, &mut mutated)
+                .await
         }
         .await;
-        finalize_stop_row(row, result, &external)
+        Ok((finalize_stop_row(row, result, &external)?, mutated))
     }
     async fn resolve_stop_job(
         self: &Arc<Self>,
@@ -216,6 +270,7 @@ impl LaunchCoordinator {
         retained: Result<Option<Arc<Job>>>,
         row: &mut AgentStopResult,
         external: &mut Vec<super::embedded_stop::EmbeddedRetirement>,
+        mutated: &mut bool,
     ) -> std::result::Result<Option<Arc<Job>>, StopOutcomeError> {
         let agent = row.target.agent.id.clone();
         let current = self
@@ -234,6 +289,18 @@ impl LaunchCoordinator {
             se_core::ops::stop_plan::check_expected_session(expected_session, &current)
                 .map_err(StopOutcomeError::Precondition)?;
         }
+        if ctx.if_idle {
+            let has_matching_unsettled_job =
+                matches!(&retained, Ok(Some(job)) if Self::job_matches_current(job, &current));
+            self.check_if_idle_before_stop(
+                &row.target.project.id,
+                &row.target.agent.id,
+                ctx.expected_session_id.as_ref(),
+                &current,
+                has_matching_unsettled_job,
+            )
+            .map_err(StopOutcomeError::Precondition)?;
+        }
         let unsettled = ctx.expected.is_some()
             && matches!(&retained, Ok(Some(job)) if own_stop_unfinished(job));
         if self
@@ -250,6 +317,9 @@ impl LaunchCoordinator {
             return Ok(None);
         }
         if !unsettled {
+            if Self::has_embedded_binding(&current) {
+                *mutated = true;
+            }
             *external = self
                 .retire_embedded_bindings(
                     &current,
@@ -260,6 +330,9 @@ impl LaunchCoordinator {
                     ctx.deadline,
                 )
                 .await?;
+            if external.iter().any(|b| b.changed) {
+                *mutated = true;
+            }
         }
         if !external.is_empty() && current.processes.is_empty() {
             fill_embedded_retired(row, external);
@@ -271,11 +344,38 @@ impl LaunchCoordinator {
                 "more than one unreleased lifecycle belongs to this agent; retain the full inventory for owner reconciliation",
             )));
         }
-        let job = match retained? {
+        self.resolve_retained_or_cold_job(ctx, &current, retained, row, mutated)
+            .await
+    }
+    async fn resolve_retained_or_cold_job(
+        self: &Arc<Self>,
+        ctx: &StopTargetCtx<'_>,
+        current: &se_store::ControlTarget,
+        retained: Result<Option<Arc<Job>>>,
+        row: &mut AgentStopResult,
+        mutated: &mut bool,
+    ) -> std::result::Result<Option<Arc<Job>>, StopOutcomeError> {
+        let retained = match retained? {
+            // A settled prior managed job must not mask a newer live external seat.
+            Some(job)
+                if ctx.if_idle
+                    && !Self::job_matches_current(&job, current)
+                    && (!current.sessions.is_empty() || !current.processes.is_empty()) =>
+            {
+                None
+            }
+            other => other,
+        };
+        let job = match retained {
             Some(job) => Some(job),
+            None if ctx.if_idle => {
+                return self
+                    .resolve_if_idle_cold_job(current, row, ctx.deadline)
+                    .await;
+            }
             None => match &ctx.expected_session_id {
                 Some(expected_session)
-                    if latest_process_is_other_or_absent(&current, expected_session) =>
+                    if latest_process_is_other_or_absent(current, expected_session) =>
                 {
                     if current.processes.is_empty() && current.sessions.is_empty() {
                         already_stopped(
@@ -287,7 +387,8 @@ impl LaunchCoordinator {
                     None
                 }
                 _ => {
-                    self.cold_stop_job(&current, &row.target.project.id, ctx.deadline)
+                    *mutated = true;
+                    self.cold_stop_job(current, &row.target.project.id, ctx.deadline)
                         .await?
                 }
             },
@@ -310,11 +411,10 @@ impl LaunchCoordinator {
         };
         Ok(Some(job))
     }
-    async fn stop_resolved_job(
-        self: &Arc<Self>,
+    fn verify_resolved_job_preconditions(
+        &self,
         ctx: &StopTargetCtx<'_>,
-        job: Arc<Job>,
-        row: &mut AgentStopResult,
+        job: &Job,
     ) -> std::result::Result<(), StopOutcomeError> {
         if ctx
             .expected
@@ -334,20 +434,40 @@ impl LaunchCoordinator {
             return Err(StopOutcomeError::Precondition(
                 se_core::ops::stop_plan::expected_session_conflict(
                     "the agent is running a different session than expected_session_id",
+                    Some(job.session.clone()),
                 ),
             ));
         }
-        let admitted_here = if ctx.release {
+        if ctx.if_idle {
+            self.check_if_idle_job_ready(job)
+                .map_err(StopOutcomeError::Precondition)?;
+        }
+        Ok(())
+    }
+    async fn stop_resolved_job(
+        self: &Arc<Self>,
+        ctx: &StopTargetCtx<'_>,
+        job: Arc<Job>,
+        row: &mut AgentStopResult,
+        mutated: &mut bool,
+    ) -> std::result::Result<(), StopOutcomeError> {
+        self.verify_resolved_job_preconditions(ctx, &job)?;
+        let admitted_here = if ctx.release || ctx.if_idle {
             None
         } else {
-            self.interrupt_startup(
-                &job,
-                ctx.key,
-                ctx.admission.clone(),
-                ctx.fence,
-                ctx.deadline,
-            )
-            .await?
+            let admitted = self
+                .interrupt_startup(
+                    &job,
+                    ctx.key,
+                    ctx.admission.clone(),
+                    ctx.fence,
+                    ctx.deadline,
+                )
+                .await?;
+            if admitted.is_some() {
+                *mutated = true;
+            }
+            admitted
         };
         let mut locked = if ctx.release {
             job.control_state(ctx.deadline).await?
@@ -357,7 +477,7 @@ impl LaunchCoordinator {
                 job.lock(),
             )
             .await
-            .map_err(|_| StopOutcomeError::from(lifecycle_busy(admitted_here.is_some())))?
+            .map_err(|_| lock_timeout_error(ctx.if_idle, &job.session, admitted_here.is_some()))?
         };
         let work = locked.control()?;
         if ctx
@@ -367,6 +487,7 @@ impl LaunchCoordinator {
         {
             let conflict = se_core::ops::stop_plan::expected_session_conflict(
                 "the agent is running a different session than expected_session_id",
+                Some(work.meta.session.clone()),
             );
             return Err(if admitted_here.is_some() {
                 StopOutcomeError::Execution(conflict)
@@ -374,6 +495,18 @@ impl LaunchCoordinator {
                 StopOutcomeError::Precondition(conflict)
             });
         }
+        self.stop_locked_work(ctx, &job, work, admitted_here, row, mutated)
+            .await
+    }
+    async fn stop_locked_work(
+        &self,
+        ctx: &StopTargetCtx<'_>,
+        job: &Arc<Job>,
+        work: &mut super::launch::Work,
+        admitted_here: Option<se_types::EventId>,
+        row: &mut AgentStopResult,
+        mutated: &mut bool,
+    ) -> std::result::Result<(), StopOutcomeError> {
         row.target.session_id = Some(work.meta.session.clone());
         row.target.launch_id = Some(
             se_proc::session_launch_id(&work.meta.session)
@@ -385,10 +518,11 @@ impl LaunchCoordinator {
             return Ok(());
         }
         if ctx.release {
+            *mutated = true;
             work.custody.key = Some(ctx.key.clone());
             work.admission = ctx.admission.clone();
             self.release_target(work, row, ctx.deadline).await?;
-            self.settle(&job);
+            self.settle(job);
             return Ok(());
         }
         if work.custody.released() {
@@ -400,16 +534,28 @@ impl LaunchCoordinator {
             self.retire_capture(work, ctx.deadline).await?;
             return Ok(self.fill_exited(row, work, true, ctx.deadline).await?);
         }
-        self.stop_and_finish(
-            work,
-            ctx.key,
-            ctx.admission.clone(),
-            ctx.fence,
-            admitted_here,
-            ctx.deadline,
-        )
-        .await?;
-        self.settle(&job);
+        if ctx.if_idle {
+            self.check_if_idle_work(
+                job,
+                work,
+                ctx.expected_session_id.as_ref(),
+                &ctx.admission,
+                ctx.deadline,
+            )
+            .await
+            .map_err(StopOutcomeError::Precondition)?;
+        }
+        match self.stop_and_finish(ctx, job, work, admitted_here).await {
+            Ok(()) => *mutated = true,
+            Err(StopOutcomeError::Precondition(err)) => {
+                return Err(StopOutcomeError::Precondition(err));
+            }
+            Err(err) => {
+                *mutated = true;
+                return Err(err);
+            }
+        }
+        self.settle(job);
         Ok(self.fill_exited(row, work, false, ctx.deadline).await?)
     }
     /// A witnessed exit, and the temporary agents that outlived it.
@@ -629,155 +775,10 @@ fn own_stop_unfinished(job: &Job) -> bool {
 struct StopTargetCtx<'a> {
     expected: Option<se_core::ops::stop_plan::ExpectedLifecycle>,
     expected_session_id: Option<se_types::SessionId>,
+    if_idle: bool,
     key: &'a IdempotencyKey,
     release: bool,
     admission: Admission,
     fence: &'a crate::runtime::store::StopFence,
     deadline: &'a Deadline,
-}
-
-enum StopOutcomeError {
-    Precondition(SeError),
-    Execution(SeError),
-}
-
-impl From<SeError> for StopOutcomeError {
-    fn from(error: SeError) -> Self {
-        Self::Execution(error)
-    }
-}
-
-fn finalize_stop_row(
-    mut row: AgentStopResult,
-    result: std::result::Result<(), StopOutcomeError>,
-    external: &[super::embedded_stop::EmbeddedRetirement],
-) -> Result<AgentStopResult> {
-    if let Err(error) = result {
-        let error = match error {
-            StopOutcomeError::Precondition(error) => return Err(error),
-            StopOutcomeError::Execution(error) => error,
-        };
-        let cx = se_types::RenderCx {
-            project: Some(&row.target.project.id),
-            agent: Some(&row.target.agent.id),
-            commands: None,
-        };
-        row.witness.detail = Some(refusal_detail(&error, &cx));
-        row.population_reason = Some(
-            "Native closure or retained cleanup is incomplete; an empty diagnostic list proves nothing."
-                .into(),
-        );
-    }
-    if !external.is_empty() {
-        let detail = external
-            .iter()
-            .map(|binding| {
-                format!(
-                    "Engine binding {} retired; jobs in {} were not stopped",
-                    binding.session, binding.service
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("; ");
-        row.witness.detail = Some(match row.witness.detail.take() {
-            Some(previous) => format!("{previous}; {detail}"),
-            None => detail.clone(),
-        });
-        row.population = "unknown".into();
-        row.population_reason = Some(detail);
-    }
-    Ok(row)
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use se_core::ops::agent_stop::{StopCapture, StopResume, StopTarget, StopWitness};
-    use se_types::{AgentId, Code, Named, ProjectId, Provider};
-
-    fn sample_stop_row() -> Result<AgentStopResult> {
-        Ok(AgentStopResult {
-            target: StopTarget {
-                project: Named {
-                    id: ProjectId::from_parts(1_700_000_000_000, [0x11; 10])?,
-                    name: "demo".into(),
-                },
-                agent: Named {
-                    id: AgentId::from_parts(1_700_000_000_000, [0x22; 10])?,
-                    name: "worker".into(),
-                },
-                session_id: None,
-                launch_id: None,
-                provider: Provider::Claude,
-                process: None,
-            },
-            result: "unwitnessed".into(),
-            event_id: None,
-            method: None,
-            witness: StopWitness {
-                state: "unwitnessed".into(),
-                method: None,
-                observed_at: None,
-                detail: None,
-            },
-            population: "unknown".into(),
-            population_reason: None,
-            ownership_release: None,
-            remaining: Vec::new(),
-            enumeration: "unavailable".into(),
-            remaining_descendants: Vec::new(),
-            capture: StopCapture {
-                flushed: false,
-                last_event_id: None,
-            },
-            resume: StopResume {
-                state: "unavailable".into(),
-                reason: None,
-                conversation_id: None,
-                provider: Provider::Claude,
-                model: None,
-                command: String::new(),
-                argv: Vec::new(),
-            },
-        })
-    }
-
-    #[test]
-    fn finalize_stop_row_promotes_only_precondition_errors() -> Result<()> {
-        let precond = se_core::ops::stop_plan::expected_session_conflict(
-            "the agent is running a different session than expected_session_id",
-        );
-        let err = finalize_stop_row(
-            sample_stop_row()?,
-            Err(StopOutcomeError::Precondition(precond)),
-            &[],
-        )
-        .err()
-        .ok_or_else(|| SeError::invalid("test", "precondition error must promote to Err"))?;
-        assert_eq!(err.code(), Code::StateConflict);
-
-        let busy_after_interrupt = finalize_stop_row(
-            sample_stop_row()?,
-            Err(StopOutcomeError::from(lifecycle_busy(true))),
-            &[],
-        )?;
-        assert_eq!(busy_after_interrupt.result, "unwitnessed");
-        let detail = busy_after_interrupt
-            .witness
-            .detail
-            .as_deref()
-            .unwrap_or_default();
-        assert!(
-            detail.contains("the startup stop was recorded"),
-            "unexpected detail: {detail}"
-        );
-
-        let busy_without_interrupt = finalize_stop_row(
-            sample_stop_row()?,
-            Err(StopOutcomeError::from(lifecycle_busy(false))),
-            &[],
-        )?;
-        assert_eq!(busy_without_interrupt.result, "unwitnessed");
-        assert!(busy_without_interrupt.witness.detail.is_some());
-        Ok(())
-    }
 }

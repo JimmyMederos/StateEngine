@@ -43,6 +43,7 @@ pub(super) fn live_external_seat_error(plan: &LaunchPlan, home: &std::path::Path
         subject: plan.agent.name.clone(),
         reason: "a live external seat holds this agent, and --force does not end it".into(),
         next_step,
+        stop_conflict: None,
     }))
 }
 

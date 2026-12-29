@@ -9,6 +9,7 @@ fn conflict(reason: String, next_step: &str) -> SeError {
         subject: "conditional se down".into(),
         reason,
         next_step: next_step.into(),
+        stop_conflict: None,
     }))
     .with_committed(se_types::ErrorCommitted::No)
 }

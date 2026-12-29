@@ -499,6 +499,7 @@ fn within_ancestors(ttl_seconds: u32, lineage: &se_store::DelegationLineage) -> 
             ),
             next_step: "Return your result to the parent agent instead of delegating further."
                 .into(),
+            stop_conflict: None,
         }))
         .with_committed(se_types::ErrorCommitted::No)),
         limit => Ok(ttl_seconds.min(limit)),
@@ -527,6 +528,7 @@ fn over_cap(active: u32, cap: u32, actor: &Actor) -> SeError {
         subject: subject.into(),
         reason,
         next_step: next_step.into(),
+        stop_conflict: None,
     }))
     .with_committed(se_types::ErrorCommitted::No)
 }
@@ -545,6 +547,7 @@ pub(crate) fn require_delegate_authority<R: Snapshot>(op: &str, cx: &mut Cx<'_, 
                 reason: format!("temporary agents cannot use {op}; it needs a saved agent"),
                 next_step: "Return your result to the parent agent, or start a temporary helper with delegate.start if your delegation tree allows another level."
                     .into(),
+                stop_conflict: None,
             },
         ))
         .with_committed(se_types::ErrorCommitted::No));

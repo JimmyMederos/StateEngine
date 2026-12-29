@@ -166,6 +166,7 @@ fn check_remote_worker_create_config(
                 subject: "remote delegation".into(),
                 reason: "the host configuration changed after this worker was planned, altering the anchor's or worker's effective permissions".into(),
                 next_step: "Review the updated profile and retry with a new delegation key.".into(),
+                stop_conflict: None,
             },
         )));
     }
@@ -193,6 +194,7 @@ fn check_launch_config_unchanged(
                         subject: "captain launch".into(),
                         reason: "allow_captain_owner_profiles was disabled after this launch was planned".into(),
                         next_step: "Enable [delegation].allow_captain_owner_profiles or launch this seat from an Owner terminal.".into(),
+                        stop_conflict: None,
                     },
                 )));
             }
@@ -244,6 +246,7 @@ fn check_launch_config_unchanged(
                     "Retry the launch so it is planned against the current configuration."
                 }
                 .into(),
+                stop_conflict: None,
             },
         )));
     }

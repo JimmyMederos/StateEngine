@@ -22,6 +22,7 @@ fn conflict(reason: &str) -> SeError {
         subject: "first initialization".into(),
         reason: reason.into(),
         next_step: "Preserve this home and its original credential. Restore the original credential or retained database before retrying init; do not replace established history.".into(),
+        stop_conflict: None,
     }))
 }
 

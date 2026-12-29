@@ -152,6 +152,7 @@ fn stale_custody(path: &std::path::Path, reason: impl Into<String>) -> se_types:
                 "Remove '{}' if no replacement is in progress, then retry the installer",
                 path.display()
             ),
+            stop_conflict: None,
         },
     ))
 }

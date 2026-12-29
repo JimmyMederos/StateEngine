@@ -1,8 +1,13 @@
 //! Finite owner/self/creator stop selection. Cross-project owner work returns
 //! only registered project references; the host opens each admitted project
 //! snapshot separately, never promotes an agent to an owner.
+mod preconditions;
 use super::{AgentStop, agent_stop::StopTarget, inputs::Validate, process_plan};
 use crate::{commit::Cx, scope, store_error::store_error};
+pub use preconditions::{
+    StopEventFact, check_expected_session, classify_stop_event, expected_session_conflict,
+    live_session_id, stop_at_work_conflict,
+};
 use se_store::{Actor, ControlTarget, EventBody, ProjectionRecord, ReadBudget, Scope, Snapshot};
 use se_types::{AgentId, LifecycleId, Named, PageRequest, ProjectId, Result, SeError, SessionId};
 use std::{num::NonZeroU32, time::Duration};
@@ -14,6 +19,8 @@ pub struct ControlAgent {
     pub expected: Option<ExpectedLifecycle>,
     /// Optimistic-concurrency precondition from `AgentStop::expected_session_id`.
     pub expected_session_id: Option<SessionId>,
+    /// Conditional idle-only precondition from `AgentStop::if_idle`.
+    pub if_idle: bool,
 }
 
 /// Ordinary stop cannot choose among several unreleased lifecycles.
@@ -71,77 +78,6 @@ pub fn recovery_actions(
     actions
 }
 
-/// Refusal returned when `agent.stop`'s `expected_session_id` does not match.
-pub fn expected_session_conflict(reason: &str) -> SeError {
-    SeError::new(se_types::Detail::StateConflict(
-        se_types::details::StateConflict {
-            subject: "agent.stop".into(),
-            reason: reason.into(),
-            next_step:
-                "Inspect the agent with `agent.list` or `agent.show` to read its current session ID before stopping."
-                    .into(),
-        },
-    ))
-    .with_committed(se_types::ErrorCommitted::No)
-}
-
-/// Verify `expected` matches the target agent's live work, or its latest ended
-/// session when nothing is live. Refuses with `StateConflict` on any mismatch.
-pub fn check_expected_session(expected: &SessionId, control: &ControlTarget) -> Result<()> {
-    if !control.sessions.is_empty() || !control.processes.is_empty() {
-        let foreign_session = control
-            .sessions
-            .iter()
-            .any(|head| match &head.current.body {
-                EventBody::SessionPrepared { session, .. }
-                | EventBody::SessionActivated { session, .. } => session != expected,
-                _ => true,
-            });
-        let foreign_process = control
-            .processes
-            .iter()
-            .any(|head| match &head.current.body {
-                EventBody::ProcessRegistered { identity, .. }
-                | EventBody::ProcessTransition { identity, .. } => {
-                    identity.session.as_ref() != Some(expected)
-                }
-                _ => true,
-            });
-        if foreign_session || foreign_process {
-            return Err(expected_session_conflict(
-                "the agent is running a different session than expected_session_id",
-            ));
-        }
-        return Ok(());
-    }
-    match &control.latest_session {
-        se_types::Read::Present { value } => {
-            let matches = matches!(
-                &value.current.body,
-                EventBody::SessionPrepared { session, .. }
-                    | EventBody::SessionActivated { session, .. }
-                    | EventBody::SessionEnded { session, .. }
-                    | EventBody::SessionRevoked { session, .. }
-                    if session == expected
-            );
-            if !matches {
-                return Err(expected_session_conflict(
-                    "the agent's latest session differs from expected_session_id",
-                ));
-            }
-            Ok(())
-        }
-        se_types::Read::Absent { .. } => Err(expected_session_conflict(
-            "the agent has no recorded session matching expected_session_id",
-        )),
-        se_types::Read::Unknown { what } => {
-            Err(scope::unreadable("stop session precondition", what))
-        }
-        se_types::Read::Unreadable { reason, .. } => {
-            Err(scope::unreadable("stop session precondition", reason))
-        }
-    }
-}
 /// One recorded lifecycle. A stop scoped to it never touches later or other work.
 #[derive(Clone, Debug)]
 pub struct ExpectedLifecycle {
@@ -179,6 +115,7 @@ impl ExpectedLifecycle {
                     next_step:
                         "Ask the Owner of that machine to run se stop AGENT in a terminal there."
                             .into(),
+                    stop_conflict: None,
                 },
             ))
             .with_committed(se_types::ErrorCommitted::No));
@@ -200,6 +137,7 @@ impl ExpectedLifecycle {
                         subject: "scoped stop".into(),
                         reason: "the recorded lifecycle has no exit record, and newer work now runs on this agent".into(),
                         next_step: "Ask the Owner of that machine to run se stop AGENT in a terminal there and check its processes.".into(),
+                        stop_conflict: None,
                     },
                 ))
                 .with_committed(se_types::ErrorCommitted::No)),
@@ -382,6 +320,7 @@ pub fn control<R: Snapshot>(
         control,
         expected: None,
         expected_session_id: None,
+        if_idle: false,
     })
 }
 pub fn plan<R: Snapshot>(input: AgentStop, cx: &mut Cx<'_, R>) -> Result<StopPlan> {
@@ -422,6 +361,7 @@ pub fn plan<R: Snapshot>(input: AgentStop, cx: &mut Cx<'_, R>) -> Result<StopPla
         )?;
         let mut target = control(project, agent, cx)?;
         target.expected_session_id = input.expected_session_id.clone();
+        target.if_idle = input.if_idle;
         vec![target]
     } else if matches!(cx.admission.scope, Scope::Project(_)) {
         agents(projects[0].clone(), cx)?

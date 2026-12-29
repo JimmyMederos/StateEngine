@@ -278,6 +278,7 @@ fn conflict(op: &str, reason: String, next_step: String) -> SeError {
             subject: op.into(),
             reason,
             next_step,
+            stop_conflict: None,
         },
     ))
     .with_committed(se_types::ErrorCommitted::No)

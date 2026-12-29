@@ -306,6 +306,43 @@ impl Session {
             processed: state.processed,
         })
     }
+    pub fn live_idle(&self) -> crate::harness::binding::LiveIdle {
+        use crate::harness::binding::LiveIdle;
+        if self.closing.load(Ordering::Acquire) {
+            return LiveIdle::Uncertain("ACP session is closing");
+        }
+        let Ok(state) = self.lock() else {
+            return LiveIdle::Uncertain("ACP session state is unreadable");
+        };
+        let Ok(transport) = self.connection.diagnostics() else {
+            return LiveIdle::Uncertain("ACP transport diagnostics are unreadable");
+        };
+        if state.failure.is_some() || transport.failure.is_some() {
+            return LiveIdle::Uncertain("ACP session stream reported a failure");
+        }
+        if state.open.conversation().is_none() {
+            return LiveIdle::Uncertain("ACP conversation is not established");
+        }
+        if !state.permissions.is_empty() {
+            return LiveIdle::AtWork("pending tool approval awaits a decision");
+        }
+        if !state.forms.is_empty() {
+            return LiveIdle::AtWork("pending elicitation form awaits a response");
+        }
+        if state.active.is_some() {
+            return LiveIdle::AtWork("active turn in progress");
+        }
+        if state.cancelling != Cancellation::None {
+            return LiveIdle::AtWork("turn cancellation is in progress");
+        }
+        if state.autonomous.is_some() {
+            return LiveIdle::AtWork("autonomous turn activity is in progress");
+        }
+        if state.carried_tools.has_open() {
+            return LiveIdle::AtWork("unsettled tool call is still open");
+        }
+        LiveIdle::Idle
+    }
     pub async fn initialize(&self, cx: CallContext) -> Result<()> {
         let until = super::connection::until(&cx)?;
         let _input = self

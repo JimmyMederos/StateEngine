@@ -168,6 +168,7 @@ pub(crate) async fn prepare_init_configuration(
                             "harness `{name}` is not loaded in the running host's startup configuration"
                         ),
                         next_step: "Check and restart the running host (`se down` then `se up` with the same --home) after publishing the harness descriptor, then retry `se init`".into(),
+                        stop_conflict: None,
                     },
                 )),
             ));

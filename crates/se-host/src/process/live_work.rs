@@ -54,6 +54,28 @@ impl LaunchCoordinator {
         Ok(operation)
     }
 
+    /// True if a launch or takeover operation is currently admitted for `(project, agent)`.
+    pub(super) fn has_in_flight_launch(
+        &self,
+        project: &ProjectId,
+        agent: &AgentId,
+    ) -> Result<bool> {
+        let operations = self
+            .operations
+            .0
+            .lock()
+            .map_err(|_| error("launch activity", "poisoned registry"))?;
+        Ok(operations.iter().filter_map(Weak::upgrade).any(|op| {
+            matches!(
+                &*op,
+                Operation::Launch {
+                    project: p,
+                    agent: a,
+                } if p == project && a == agent
+            )
+        }))
+    }
+
     /// Everything live here. When that is nothing and `close` is set, launches,
     /// delegations, stops and removals are refused from the same moment, so
     /// nothing starts between this answer and the host stop it allows. Closing

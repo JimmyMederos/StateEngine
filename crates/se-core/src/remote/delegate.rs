@@ -152,6 +152,7 @@ pub fn plan_delegate<R: Snapshot>(
             subject: "remote delegate".into(),
             reason: "a temporary agent cannot anchor delegation (depth limit is 1)".into(),
             next_step: "Ask the destination Owner to allow a saved agent with se remote permissions --name <saved-alias> --launch in a terminal.".into(),
+            stop_conflict: None,
         }))
         .with_committed(se_types::ErrorCommitted::No));
     }

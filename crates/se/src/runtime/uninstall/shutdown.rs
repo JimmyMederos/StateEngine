@@ -88,6 +88,7 @@ fn absent_store_refusal(reason: String, step: String) -> SeError {
         subject: "uninstall runtime shutdown".into(),
         reason,
         next_step: format!("{RETAINED} {step}"),
+        stop_conflict: None,
     }))
 }
 
@@ -96,5 +97,6 @@ fn refusal(reason: String) -> SeError {
         subject: "uninstall runtime shutdown".into(),
         reason,
         next_step: "Installation files, its record and PATH were retained. Resolve the named shutdown failure with se status or se stop using this same --home, then retry se uninstall; retained history, conversations and credentials remain available.".into(),
+        stop_conflict: None,
     }))
 }

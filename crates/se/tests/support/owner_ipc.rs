@@ -129,6 +129,7 @@ pub(crate) fn run_se_json(
     Ok(serde_json::from_str(&stdout)?)
 }
 
+#[allow(dead_code, reason = "shared test helper used by ACP integration tests")]
 pub(crate) fn write_acp_stub(
     dir: &Path,
     name: &str,

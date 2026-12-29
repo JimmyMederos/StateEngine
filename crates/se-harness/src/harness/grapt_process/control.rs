@@ -114,6 +114,50 @@ impl Control {
         Ok(rows.is_empty())
     }
 
+    pub async fn require_no_pending_permissions(
+        &self,
+        session: &str,
+        deadline: &Deadline,
+    ) -> Result<()> {
+        if session.is_empty() {
+            return Err(shutdown_refusal(
+                "Grapt conversation id is absent; service retained",
+            ));
+        }
+        let permissions = self
+            .read(&["api", "session", session, "permission"], deadline)
+            .await?;
+        if permissions["hasMore"] != false {
+            return Err(shutdown_refusal(
+                "Grapt permission inventory is incomplete; service retained",
+            ));
+        }
+        let rows = permissions["data"].as_array().ok_or_else(|| {
+            shutdown_refusal("Grapt permissions array is absent; service retained")
+        })?;
+        for permission in rows {
+            match permission.get("status").and_then(Value::as_str) {
+                Some("pending") => {
+                    return Err(shutdown_refusal(
+                        "Grapt session has a pending tool permission; service retained",
+                    ));
+                }
+                Some("suspended") => {
+                    return Err(shutdown_refusal(
+                        "Grapt session has a suspended permission; service retained",
+                    ));
+                }
+                Some("approved" | "denied" | "rejected" | "replied") => (),
+                _ => {
+                    return Err(shutdown_refusal(
+                        "Grapt permission status is absent or unsupported; service retained",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub async fn put_session_capability(
         &self,
         session: &str,

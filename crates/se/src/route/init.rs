@@ -218,6 +218,7 @@ fn acquire_setup_lease(cx: &Bootstrap, human_only: bool) -> Result<SetupLease> {
             next_step:
                 "Wait for that operation, or run se down with the same --home, then retry se init"
                     .into(),
+            stop_conflict: None,
         },
     )))
 }

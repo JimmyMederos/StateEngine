@@ -73,6 +73,7 @@ fn transition(files: &Files, action: Transition) -> Result<std::fs::File> {
         subject: "host lifecycle".into(),
         reason: reason.into(),
         next_step: "Wait for the current host operation to finish, then retry the command with its original key.".into(),
+        stop_conflict: None,
     })).with_committed(se_types::ErrorCommitted::No))
 }
 

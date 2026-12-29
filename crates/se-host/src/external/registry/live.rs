@@ -23,6 +23,7 @@ impl RegistryState {
                 subject: "external seat".into(),
                 reason: "this host is stopping, so it takes no new claim or seat".into(),
                 next_step: "Wait a few seconds, start a host with `se up` if none runs, then connect the bridge again.".into(),
+                stop_conflict: None,
             },
         ))
         .with_committed(se_types::ErrorCommitted::No))
@@ -82,4 +83,57 @@ impl ExternalRegistry {
         self.state.lock().map_err(|_| poisoned())?.closing = false;
         Ok(())
     }
+
+    /// Snapshot an agent's live external seat/claim state for conditional `agent.stop --if-idle`.
+    pub(crate) fn agent_idle_state(
+        &self,
+        project: &ProjectId,
+        agent: &AgentId,
+        now_us: i64,
+    ) -> Result<ExternalAgentIdleState> {
+        let mut state = self.state.lock().map_err(|_| poisoned())?;
+        prune_expired(&mut state);
+        if state
+            .pending
+            .values()
+            .any(|claim| &claim.project_id == project && &claim.agent_id == agent)
+        {
+            return Ok(ExternalAgentIdleState::PendingClaim);
+        }
+        if let Some(rev) = state
+            .pending_revocations
+            .values()
+            .find(|rev| &rev.project_id == project && &rev.agent_id == agent)
+        {
+            return Ok(ExternalAgentIdleState::PendingRevocation {
+                session_id: rev.session_id.clone(),
+            });
+        }
+        if let Some(lease) = state.active.get(&(project.clone(), agent.clone())) {
+            if lease.cleanup_reason.is_some()
+                || lease.approval_observer_lost
+                || lease.expires_at_us <= now_us
+            {
+                return Ok(ExternalAgentIdleState::Settling {
+                    session_id: lease.session_id.clone(),
+                });
+            }
+            let busy = lease.activity.borrow().phase == super::activity::Phase::Busy;
+            return Ok(ExternalAgentIdleState::Active {
+                session_id: lease.session_id.clone(),
+                busy,
+            });
+        }
+        Ok(ExternalAgentIdleState::None)
+    }
+}
+
+/// Live external seat state for one agent when evaluating `agent.stop` (`if_idle: true`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum ExternalAgentIdleState {
+    None,
+    PendingClaim,
+    PendingRevocation { session_id: SessionId },
+    Settling { session_id: SessionId },
+    Active { session_id: SessionId, busy: bool },
 }

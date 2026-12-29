@@ -45,6 +45,7 @@ impl VersionOnlyIo {
                 ),
                 next_step: "No provider attach is attempted by the native version reuse judges."
                     .into(),
+                stop_conflict: None,
             },
         ))
     }

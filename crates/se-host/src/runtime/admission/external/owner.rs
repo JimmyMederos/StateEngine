@@ -53,6 +53,7 @@ pub(super) fn session_precondition_conflict(op: &str, reason: &str) -> SeError {
             subject: op.into(),
             reason: reason.into(),
             next_step: "Inspect the agent's active external seat (`external.list` or `agent.show`) to obtain its current session_id before retrying.".into(),
+            stop_conflict: None,
         },
     ))
     .with_committed(se_types::ErrorCommitted::No)

@@ -167,6 +167,8 @@ impl SessionForwarder {
         {
             return Err(policy.map_pre_reply(invalid("the expected session transport generation")));
         }
+        ensure_host_supports_stop_if_idle(&self.connection, &call)
+            .map_err(|error| policy.map_pre_reply(error))?;
         let generation = call.generation;
         let output = exchange_connected(
             &mut self.connection,
