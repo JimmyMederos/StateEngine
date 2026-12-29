@@ -117,6 +117,7 @@ impl AnyOp {
             | DelegateStart(_)
             | DelegateCancel(_)
             | StoreRestore(_)
+            | CredentialRecover(_)
             | StoreForget(_)
             | ProjectRemove(_)
             | AgentShow(_)

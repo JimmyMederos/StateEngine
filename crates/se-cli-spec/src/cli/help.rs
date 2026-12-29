@@ -17,6 +17,7 @@ pub(super) fn group(name: &str) -> Option<&'static str> {
         "working-state" => "Read or save an agent's working notes",
         "agent" => "Create and inspect saved agents",
         "atlas" => "Ask about code: names, paths, text or a description; callers, impact, changes",
+        "credential" => "Recover this data home's missing machine credential",
         "config" => "Read or change user configuration and saved agent settings",
         "harness" => "Register protocol agents that saved agents can run",
         "hook" => "Receive provider lifecycle events",
@@ -80,6 +81,9 @@ pub(super) fn command(name: &str) -> Option<&'static str> {
         #[cfg(feature = "import")]
         "store.import_node" => "Import retained history without changing its source files",
         "store.restore" => "Restore history from the newest verified automatic backup",
+        "credential.recover" => {
+            "Create a new machine credential after the original file was deleted, keeping saved work"
+        }
         "store.forget" => "Permanently erase message or captured-turn bodies you name",
         "project.init" => "Register this folder and save your first agent",
         "project.move" => "Re-attach a project after moving its repository folder",

@@ -4,6 +4,7 @@ pub mod approval;
 mod chief;
 mod continuity;
 mod control;
+mod credential;
 mod doctor;
 pub mod error;
 mod event;
@@ -224,6 +225,9 @@ fn render_core_outputs(
         (HumanKind::Import, AnyOutput::ImportNode(v)) => import::output(&v.value, out),
         (HumanKind::Erasure, AnyOutput::StoreForget(v)) => forget::output(&v.value, out),
         (HumanKind::Restore, AnyOutput::StoreRestore(v)) => restore::output(&v.value, out),
+        (HumanKind::CredentialRecovery, AnyOutput::CredentialRecover(v)) => {
+            credential::output(&v.value, out)
+        }
         (HumanKind::Init, AnyOutput::ProjectInit(v)) => write::init(&v.value, home, out),
         (HumanKind::ProjectMove, AnyOutput::ProjectMove(v)) => write::move_output(&v.value, out),
         (HumanKind::WorktreeRemove, AnyOutput::WorktreeRemove(v)) => writeln!(

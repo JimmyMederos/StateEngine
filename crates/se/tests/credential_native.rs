@@ -149,6 +149,29 @@ fn malformed_is_not_replaced() -> Check {
     }
     Ok(())
 }
+fn recovery_creates_only_where_absence_is_witnessed() -> Check {
+    let home = Home::new()?;
+    let files = home.files()?;
+    assert_eq!(credential::recover(&files)?, credential::Recovery::Created);
+    let created = home.outside()?;
+    assert_eq!(
+        credential::recover(&files)?,
+        credential::Recovery::AlreadyPresent
+    );
+    assert!(home.outside()?.expose() == created.expose());
+    home.inventory(&["credential"])?;
+
+    // Bytes that appear between the absence read and publication are not ours.
+    let ours = Secret::new(vec![9; 32])?;
+    let staged = credential::stage(&files, &ours)?;
+    let error = credential::publish_recovered(&files, &staged, &ours)
+        .err()
+        .ok_or("recovery claimed another writer's credential")?;
+    assert_eq!(error.code(), se_types::Code::StateConflict);
+    assert_eq!(error.committed(), se_types::ErrorCommitted::No);
+    assert!(home.outside()?.expose() == created.expose());
+    home.inventory(&["credential"])
+}
 fn native_failure_has_no_publication() -> Check {
     let home = Home::new()?;
     let error = credential::initialize(&home.files()?)
@@ -184,8 +207,9 @@ fn main() -> Check {
     publication_and_reuse()?;
     absence_is_not_initialization()?;
     malformed_is_not_replaced()?;
+    recovery_creates_only_where_absence_is_witnessed()?;
     println!(
-        "3 passed, 0 failed; actual credential adapter with outside protected readback; public init NOT GRADED"
+        "4 passed, 0 failed; actual credential adapter with outside protected readback; public init NOT GRADED"
     );
     Ok(())
 }

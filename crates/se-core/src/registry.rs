@@ -124,6 +124,7 @@ pub enum HumanKind {
     Hook,
     Restore,
     CredentialRotation,
+    CredentialRecovery,
     Uninstall,
     Import,
     Erasure,

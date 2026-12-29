@@ -215,6 +215,7 @@ Library lifecycle methods (`open`, capability verification, tool catalogue/call,
 | Name | CLI path | MCP tool or reason for none | Auth | Effect | Inputs | Output | Journey |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `store.restore` | `restore` | none — separate human-only history recovery | owner | write; custody for affected agents | required key; printed newest verified valid automatic backup, exact agents/credentials affected and events lost; human-presence check | `RestoreResult`: preserved corrupt source, independently verified restored store, lost interval/count or explicit unknown/refusal; no salvage | support J3, J5 |
+| `credential.recover` | `credential recover` | none — offline local owner recovery; no agent or MCP session may recover credentials | owner | custody | stopped, already initialized home whose credential file is missing; exact OS owner outside every agent tree; no terminal needed; `--read-only`, `--as` and session callers refuse | `CredentialRecoverOutput`: `recovered`, or `already_present` with the credential unchanged; a running host, or an unreadable or malformed credential, refuses; never credential bytes or a digest. A new credential signs out machines paired for remote access | support J3, J5 |
 | `credential.rotate` | `credential rotate` | none — separate human-only credential replacement | owner | write; custody for affected sessions | required key, printed exact credential/session consequences, human-presence check | `CredentialRotation`: revoked sessions and new credential readback; never an implicit config repair | planned, support J3, J5 |
 | `installation.uninstall` | `uninstall` | none — human-only installation removal | owner | custody | required key, printed owned install/integration/PATH plan and affected agents/credentials, human-presence check | `UninstallResult`: exact stops/revocations, removed owned files/integrations and restored managed PATH, independent fresh-shell readback; repositories/history preserved | J5 |
 | `store.import_node` | `import --from-node PATH` (optional `import` build feature; not in the standard release archive) | none — explicit owner migration of historical data | owner | write | original Node state root, supported format versions, import identity; no executable callbacks | `ImportReceipt`: source provenance, imported/deduplicated/rejected counts, omissions and resume-binding results; originals retained | support J2–J4 |
@@ -342,7 +343,7 @@ With captain nudges on, an attached project's captain that sits idle on open ass
 This block is generated from the `ops!` registry in `crates/se-core/src/ops/mod.rs` and the design tables above; `cargo test` fails when it drifts from either source. Regenerate with `SE_OPS_INVENTORY_UPDATE=1 cargo test -p se-core --test ops_inventory_drift`.
 
 <!-- BEGIN GENERATED: ops-inventory (do not edit between the markers) -->
-Registered: 97 operations (84 core, 13 Atlas), 41 MCP tools (40 core, 1 Atlas). Planned: 5 operations, 1 MCP tool.
+Registered: 98 operations (85 core, 13 Atlas), 41 MCP tools (40 core, 1 Atlas). Planned: 5 operations, 1 MCP tool.
 
 | Operation | CLI | MCP tool | Auth | Effect |
 | --- | --- | --- | --- | --- |
@@ -434,6 +435,7 @@ Registered: 97 operations (84 core, 13 Atlas), 41 MCP tools (40 core, 1 Atlas). 
 | `delegate.start` | delegate | `stateengine_delegate` | either | custody |
 | `delegate.cancel` | delegate cancel | `stateengine_delegate_cancel` | either | custody |
 | `store.restore` | restore | none | owner | custody |
+| `credential.recover` | credential recover | none | owner | custody |
 | `store.forget` | forget | none | owner | custody |
 | `project.remove` | remove | none | owner | custody |
 | `agent.show` | agent show | none | owner | read |

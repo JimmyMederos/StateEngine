@@ -169,6 +169,7 @@ pub fn foreground(
         return Err(SeError::invalid("runtime owner", "native owner authority"));
     }
     let machine = super::identity::require_machine(&files)?;
+    super::setup::uncommitted(super::credential::require(&files))?;
     let recovery = match discovery::route(cx)? {
         se_host::EndpointRoute::Live(endpoint) => {
             let options = execute::options();

@@ -307,6 +307,7 @@ impl Kernel {
             AnyOp::MessageInbox(input) => plan_message_inbox(self, input, cx),
             AnyOp::DiagnosticBundle(_)
             | AnyOp::StoreRestore(_)
+            | AnyOp::CredentialRecover(_)
             | AnyOp::HarnessAdd(_)
             | AnyOp::HarnessList(_)
             | AnyOp::DelegationSet(_)

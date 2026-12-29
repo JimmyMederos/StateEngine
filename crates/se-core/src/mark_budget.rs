@@ -97,6 +97,7 @@ impl AnyOp {
             | Self::DelegateStart(_)
             | Self::DelegateCancel(_)
             | Self::StoreRestore(_)
+            | Self::CredentialRecover(_)
             | Self::StoreForget(_)
             | Self::ProjectRemove(_)
             | Self::AgentShow(_)

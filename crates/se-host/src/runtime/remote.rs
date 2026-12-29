@@ -207,6 +207,7 @@ impl KeptRequest {
             | AnyOp::DelegateStart(_)
             | AnyOp::DelegateCancel(_)
             | AnyOp::StoreRestore(_)
+            | AnyOp::CredentialRecover(_)
             | AnyOp::StoreForget(_)
             | AnyOp::ProjectRemove(_)
             | AnyOp::AgentShow(_)

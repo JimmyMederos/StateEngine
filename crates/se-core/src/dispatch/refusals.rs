@@ -10,7 +10,8 @@ pub(super) fn remote_refused() -> SeError {
     )
 }
 
-// Home-wide owner work: a diagnostic bundle, a store restore or a harness descriptor.
+// Home-wide owner work: a diagnostic bundle, a store restore, a credential
+// recovery or a harness descriptor.
 pub(super) fn home_owner_refused() -> SeError {
     SeError::invalid(
         "home-wide owner adapter",
