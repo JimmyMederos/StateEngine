@@ -6,7 +6,7 @@
   "crates": {
     "se-host": 85014,
     "se-core": 43503,
-    "se-store": 39041,
+    "se-store": 39066,
     "se": 33669,
     "se-harness": 44641,
     "se-native-proc": 18474,
@@ -80,7 +80,7 @@
     "crates/se-host/src/http": 2248,
     "crates/se-store/src/codec": 2156,
     "crates/se-store/src/contract": 3263,
-    "crates/se-store/src/sql": 1126,
+    "crates/se-store/src/sql": 1151,
     "crates/se-store/src/codec/facts": 529,
     "crates/se-host/src/remote/control": 2011,
     "crates/se-cli-spec/src/cli": 2737,

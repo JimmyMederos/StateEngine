@@ -67,42 +67,68 @@ fn unix_open_refuses_a_symlinked_final_name_behind_a_trusted_ancestor() -> Resul
     Ok(())
 }
 
-/// The calls that can compile a cached statement, each with how many of its
-/// first arguments are SQL: a whole statement, or a table and a filter.
-const CACHED_CALLS: [(&str, usize); 4] = [
-    (".prepare_cached(", 1),
-    (".cached_row(", 1),
-    (".head(", 2),
-    (".head_with(", 2),
+/// The calls that can compile a cached statement, each with the positions of
+/// its arguments that become SQL: a whole statement; or a table, a filter and
+/// the column of the original event.
+const CACHED_CALLS: [(&str, &[usize]); 4] = [
+    (".prepare_cached(", &[0]),
+    (".cached_row(", &[0]),
+    (".head(", &[0, 1, 3]),
+    (".head_with(", &[0, 1, 3]),
 ];
 
-/// `source` from its first code on, past blanks and line comments.
-fn code(source: &str) -> &str {
-    let mut rest = source.trim_start();
-    while let Some(comment) = rest.strip_prefix("//") {
-        rest = comment
-            .split_once('\n')
-            .map_or("", |(_, next)| next.trim_start());
-    }
-    rest
-}
-
-/// What follows an argument that is one string literal and nothing more.
-fn after_literal(argument: &str) -> Option<&str> {
-    let text = argument.strip_prefix('"')?;
+/// The length of the string literal that `source` starts with, if it does.
+fn literal(source: &str) -> Option<usize> {
     let mut escaped = false;
-    let end = text.find(|c| {
+    let end = source.strip_prefix('"')?.find(|c| {
         let ends = c == '"' && !escaped;
         escaped = c == '\\' && !escaped;
         ends
     })?;
-    let rest = code(&text[end + 1..]);
-    rest.strip_prefix(',')
-        .or_else(|| rest.starts_with(')').then_some(rest))
+    Some(end + 2)
+}
+
+/// The arguments of a call, given the source that follows its parenthesis.
+fn arguments(source: &str) -> Vec<String> {
+    let mut found = vec![String::new()];
+    let (mut depth, mut at) = (0, 0);
+    while let Some(next) = source[at..].chars().next() {
+        let rest = &source[at..];
+        if rest.starts_with("//") {
+            at += rest.find('\n').unwrap_or(rest.len());
+            continue;
+        }
+        let length = literal(rest).unwrap_or(next.len_utf8());
+        match next {
+            ')' | ']' | '}' if depth == 0 => break,
+            ')' | ']' | '}' => depth -= 1,
+            '(' | '[' | '{' => depth += 1,
+            _ => {}
+        }
+        if next == ',' && depth == 0 {
+            found.push(String::new());
+        } else if let Some(argument) = found.last_mut() {
+            argument.push_str(&rest[..length]);
+        }
+        at += length;
+    }
+    found
+        .iter()
+        .map(|argument| argument.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect()
+}
+
+/// Whether an argument is one string literal, or an option that names its text.
+fn fixed(argument: &str) -> bool {
+    let named = argument
+        .strip_prefix("Some(")
+        .and_then(|rest| rest.strip_suffix(')'))
+        .unwrap_or(argument);
+    argument == "None" || literal(named) == Some(named.len())
 }
 
 /// How many cached calls the sources under `folder` make. `built` receives each
-/// one whose SQL is not a literal, from that argument to the end of its line.
+/// one whose SQL is not all fixed text, with the arguments that are not.
 fn cached_sites(folder: &std::path::Path, built: &mut Vec<String>) -> std::io::Result<usize> {
     let mut sites = 0;
     for entry in std::fs::read_dir(folder)? {
@@ -115,14 +141,14 @@ fn cached_sites(folder: &std::path::Path, built: &mut Vec<String>) -> std::io::R
             for (call, texts) in CACHED_CALLS {
                 for (at, _) in source.match_indices(call) {
                     sites += 1;
-                    let mut rest = code(&source[at + call.len()..]);
-                    for _ in 0..texts {
-                        let Some(next) = after_literal(rest) else {
-                            let argument = rest.lines().next().unwrap_or_default();
-                            built.push(format!("{file} {call}{argument}"));
-                            break;
-                        };
-                        rest = code(next);
+                    let given = arguments(&source[at + call.len()..]);
+                    let open: Vec<_> = texts
+                        .iter()
+                        .map(|text| given.get(*text).map_or("missing", String::as_str))
+                        .filter(|argument| !fixed(argument))
+                        .collect();
+                    if !open.is_empty() {
+                        built.push(format!("{file} {call}{})", open.join(", ")));
                     }
                 }
             }
@@ -147,11 +173,11 @@ fn the_statement_cache_holds_what_one_status_can_reach() -> Result<(), Box<dyn E
     // one recipient; and a project's head, in its own scope or in the registry.
     // Add a new site here only with the number of texts status can give it.
     let known = [
-        "access.rs .cached_row(&format!(",
-        "access.rs .head_with(table, filter, keys, original, &|seq| {",
+        "access.rs .cached_row(&format!( \"SELECT revision,last_seq,{} FROM {table} WHERE {filter}\", original.unwrap_or(\"NULL\") ))",
+        "access.rs .head_with(table, filter, original)",
         "access.rs .prepare_cached(sql)",
         "message.rs .prepare_cached(&statement)",
-        "project.rs .head(&filter, &[&p], Some(\"first_seq\"))",
+        "project.rs .head(&filter)",
     ];
     assert_eq!(built, known);
     let shapes = sites + 2;
