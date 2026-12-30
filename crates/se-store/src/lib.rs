@@ -64,7 +64,7 @@ pub use open::{
 pub use read::moved::AGENT_TRANSFER_SCHEMA;
 pub use read::{Changes, ChangesQuery, SqliteSnapshot, StoredChange};
 pub use read_phase::{ExternalSeatPage, ReadPhase};
-pub use read_phase_pool::{ReadConnectionIdentity, ReadPhasePool};
+pub use read_phase_pool::{ReadConnectionIdentity, ReadPhasePool, ReadReuse};
 use sql::{connection, error, identity, sql_value};
 pub use transcript::*;
 pub use writer::{SqliteClient, SqliteWriter};

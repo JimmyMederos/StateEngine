@@ -10,7 +10,7 @@ use se_core::{
     store_error::store_error,
 };
 use se_host::client::{ClientOptions, lease::ClientCredential};
-use se_store::{Snapshot, SqliteFactory, StateFiles};
+use se_store::{ReadStore, Snapshot, SqliteFactory, StateFiles};
 use se_types::{AgentId, EventId, MessageId, Read, Result, SeError, Secret};
 use std::{
     io::Read as _,
@@ -494,8 +494,7 @@ fn dispatch_read(
     let (mut snapshot, mut host_contacted) =
         match hosted_resume(ctx, &mut op, snapshot, diagnostic)? {
             Resumed::Hosted(hosted) => {
-                return super::status::finish(ctx.cx, ctx.reader, hosted, &ctx.caller.admission)
-                    .map_err(setup::after_prior_write);
+                return finish_status(ctx, hosted).map_err(setup::after_prior_write);
             }
             Resumed::Local {
                 snapshot,
@@ -504,7 +503,6 @@ fn dispatch_read(
         };
     let RouteContext {
         cx,
-        reader,
         caller,
         selections,
         observation_deadline,
@@ -562,10 +560,14 @@ fn dispatch_read(
         output =
             merge_live_observation(ctx, output, observation_op, &mut host_contacted, diagnostic)?;
     }
-    read_outcome(
-        host_contacted,
-        super::status::finish(cx, reader, output, &caller.admission),
-    )
+    read_outcome(host_contacted, finish_status(ctx, output))
+}
+
+fn finish_status(ctx: RouteContext<'_>, output: AnyOutput) -> Result<AnyOutput> {
+    let (cx, admission) = (ctx.cx, &ctx.caller.admission);
+    let open = |scope| ctx.reader.snapshot(scope);
+    let output = super::status::summarize(cx, open, output, admission)?;
+    super::status::finish(cx, output, admission)
 }
 
 fn merge_live_observation(

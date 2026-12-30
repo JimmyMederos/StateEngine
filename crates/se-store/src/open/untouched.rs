@@ -305,10 +305,13 @@ impl SqliteFactory {
                 state_directory: directory,
                 busy_timeout: o.busy_timeout,
             };
-            let opened =
-                Self::existing_finish_mode(&options, Default::default(), false, mode, |r, db| {
-                    Self::finish_untouched(r, db, idle)
-                });
+            let opened = Self::existing_finish_mode(
+                &options,
+                Default::default(),
+                false,
+                mode,
+                |r, db, before| Self::finish_untouched(r, db, before, idle),
+            );
             match opened {
                 Ok(Read::Present { value }) if value.reader.is_some() => {
                     Ok(Read::Present { value })
@@ -322,6 +325,7 @@ impl SqliteFactory {
     fn finish_untouched(
         reader: SqliteReader,
         db: Connection,
+        before: Option<StoreFiles>,
         idle: Option<IdleHome>,
     ) -> StoreResult<UntouchedStore> {
         let recorded = connection::recorded_schema(&db)
@@ -334,7 +338,7 @@ impl SqliteFactory {
             }
             SchemaFit::Current | SchemaFit::MigrationRequired => {
                 let slot = reader.slots.acquire()?;
-                Some((reader.read_phase_on(slot, db)?, reader))
+                Some((reader.read_phase_on(slot, db, before)?, reader))
             }
         };
         Ok(UntouchedStore {

@@ -304,7 +304,7 @@ impl SqliteSnapshot {
         args.push(Value::Integer(i64::from(budget.page.limit.get()) + 1));
         let mut q = self
             .db
-            .prepare(&statement)
+            .prepare_cached(&statement)
             .map_err(|error| self.read_sql(error))?;
         q.query_map(rusqlite::params_from_iter(args), |r| {
             Ok((

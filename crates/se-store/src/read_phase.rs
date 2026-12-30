@@ -1,5 +1,11 @@
 //! One read pin owned by a finite synchronous host phase.
-use crate::{connection, error::*, open::SqliteReader, *};
+use crate::{
+    connection,
+    error::*,
+    open::{SqliteReader, StoreFiles},
+    read_phase_pool::Recycle,
+    *,
+};
 use rusqlite::{Connection, OptionalExtension};
 use se_types::Read;
 use std::{marker::PhantomData, path::PathBuf, rc::Rc};
@@ -24,7 +30,7 @@ pub struct ReadPhase {
     pub(crate) path: PathBuf,
     pub(crate) slot: crate::read_slots::ReadSlot,
     pub(crate) local: PhantomData<Rc<()>>,
-    pub(crate) recycle: Option<crate::read_phase_pool::Recycle>,
+    pub(crate) recycle: Option<Recycle>,
 }
 
 /// A bounded startup inventory. An empty target list can still advance.
@@ -39,27 +45,34 @@ impl SqliteReader {
     /// the same capacity budget with ordinary snapshots and private lookups.
     pub fn read_phase(&self) -> StoreResult<ReadPhase> {
         let slot = self.slots.acquire()?;
+        let before = self.observe_files();
         let db = self.connect()?;
-        self.read_phase_on(slot, db)
+        self.read_phase_on(slot, db, before)
     }
+    /// Begin a read on `db`. `before` holds the store's files as they were
+    /// before `db` opened them, if the connection may be kept afterwards.
     // Parameters drop in reverse order on BEGIN/header failure: SQLite must
     // close before its shared reader reservation is returned.
     pub(crate) fn read_phase_on(
         &self,
         slot: crate::read_slots::ReadSlot,
         db: Connection,
+        before: Option<StoreFiles>,
     ) -> StoreResult<ReadPhase> {
         let path = self.store_path();
         connection::begin_snapshot(&db, path)?;
         let info = connection::info_at(&db, path)?;
         self.validate_identity()?;
+        // SQLite opened the log and its index by now. Only files that stayed
+        // the same all along are known to be the ones it opened.
+        let files = before.filter(|before| self.observe_files().as_ref() == Some(before));
         Ok(ReadPhase {
             db,
             info,
             path: path.to_owned(),
             slot,
             local: PhantomData,
-            recycle: None,
+            recycle: files.map(Recycle::Close),
         })
     }
 }
@@ -262,18 +275,16 @@ impl ReadPhase {
     }
 
     /// End the read pin before returning its capacity. Ordinary phases close
-    /// physically; a host admission phase may return its idle connection to its pool.
+    /// physically; a host admission phase may return its idle connection to its
+    /// pool, and a command may keep its own for its next snapshot.
     /// Early errors and unwinding also drop the connection and its transaction.
     pub fn close(self) -> StoreResult<()> {
         self.db
             .execute_batch("ROLLBACK")
             .map_err(|e| context(sql(e), &self.path, StoreIoStage::ReadSnapshot))?;
         match self.recycle {
-            Some(recycle) => recycle.release(self.db),
-            None => self
-                .db
-                .close()
-                .map_err(|(_, e)| context(sql(e), &self.path, StoreIoStage::ReadSnapshot)),
+            Some(recycle) => recycle.release(self.db, &self.path),
+            None => connection::close_read(self.db, &self.path),
         }
     }
 

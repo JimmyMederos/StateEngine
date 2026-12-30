@@ -3,7 +3,8 @@ use super::{execute, files::Files};
 use crate::bootstrap::Bootstrap;
 use se_core::{ops::*, scope, store_error::store_error};
 use se_store::{
-    Actor, Admission, MailDirection, MessageQuery, ReadStore, RuntimeOwnerHead, Scope, Snapshot,
+    Actor, Admission, MailDirection, MessageQuery, ReadScope, ReadStore, RuntimeOwnerHead, Scope,
+    Snapshot, StoreResult,
 };
 use se_types::{Read, Result};
 
@@ -24,7 +25,8 @@ pub fn observe<R: ReadStore>(
         Ok(value) => {
             closed?;
             let output = super::session_observation::finish(value, &cx.home)?;
-            finish(cx, reader, output, admission)
+            let output = summarize(cx, |scope| reader.snapshot(scope), output, admission)?;
+            finish(cx, output, admission)
         }
         Err(error) => Err(match closed {
             Ok(()) => error,
@@ -471,10 +473,37 @@ pub(super) fn merge_resources(runtime: &mut RuntimeView, observed: &Result<AnyOu
     }
 }
 
-/// Complete cross-project reads after the selected project's read pin closes.
-pub(super) fn finish<R: ReadStore>(
+/// Complete cross-project reads after the selected project's read pin closes,
+/// each in a fresh snapshot from `open`. No host answer changes what they read.
+pub(super) fn summarize<S: Snapshot>(
     cx: &Bootstrap,
-    reader: &R,
+    open: impl Fn(ReadScope) -> StoreResult<S>,
+    mut output: AnyOutput,
+    admission: &Admission,
+) -> Result<AnyOutput> {
+    let AnyOutput::ProjectStatus(status) = &mut output else {
+        return Ok(output);
+    };
+    let value = &mut status.value;
+    let summaries = se_host::project_summaries::Summaries {
+        open,
+        admission,
+        home: &cx.home,
+        deadline: super::session_observation::deadline()?,
+    };
+    let request = value.repository_request.take().unwrap_or_default();
+    if cx.selections.status_all {
+        summaries.complete(request, value)?;
+    }
+    if value.chief.is_none() {
+        value.chief = summaries.chief()?;
+    }
+    Ok(output)
+}
+
+/// Settle what the merged observations leave open, and advise the next step.
+pub(super) fn finish(
+    cx: &Bootstrap,
     mut output: AnyOutput,
     admission: &Admission,
 ) -> Result<AnyOutput> {
@@ -484,7 +513,9 @@ pub(super) fn finish<R: ReadStore>(
     };
     let value = &mut status.value;
     se_host::adoption::status::observe(&cx.home, value);
-    if value.removal.is_none() && value.runtime.state != "running" {
+    // A status of every project has already said how to observe one Atlas index.
+    let observes_atlas = value.removal.is_none() && !cx.selections.status_all;
+    if observes_atlas && value.runtime.state != "running" {
         value.atlas.state = if cx.config.value.atlas.enabled {
             "unknown"
         } else {
@@ -501,19 +532,6 @@ pub(super) fn finish<R: ReadStore>(
             }
             .into(),
         );
-    }
-    let summaries = se_host::project_summaries::Summaries {
-        open: |scope| reader.snapshot(scope),
-        admission,
-        home: &cx.home,
-        deadline: super::session_observation::deadline()?,
-    };
-    let request = value.repository_request.take().unwrap_or_default();
-    if cx.selections.status_all {
-        summaries.complete(request, value)?;
-    }
-    if value.chief.is_none() {
-        value.chief = summaries.chief()?;
     }
     if value.removal.is_none() {
         let rows = value.agents.as_ref().map_or(&[][..], |page| page.items());

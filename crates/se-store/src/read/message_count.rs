@@ -64,10 +64,10 @@ impl SqliteSnapshot {
             && let Some(recipient) = to.as_ref()
             && own.as_ref().is_none_or(|agent| agent == recipient)
         {
-            let total: Option<Option<u64>> = self.db.query_row(
+            let total: Option<Option<u64>> = self.cached_row(
                 "SELECT h.unread_count FROM principals p LEFT JOIN resume_heads h ON h.project_id=p.project_id AND h.principal_id=p.principal_id WHERE p.project_id=? AND p.principal_id=?",
                 crate::sql_value::sql_params![project, recipient], |r| crate::sql_value::value(r,0)
-            ).optional().map_err(|error| self.read_sql(error))?;
+            )?;
             return match total {
                 Some(Some(total)) => Ok(total),
                 None => Ok(0), // No registered recipient can own matching messages.

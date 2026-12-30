@@ -56,6 +56,13 @@ impl ReadSlots {
         Ok(ReadSlot(Arc::clone(&self.0)))
     }
 }
+impl ReadSlot {
+    /// Whether this slot came from `slots`, which only one opened reader and
+    /// its clones share.
+    pub(crate) fn belongs_to(&self, slots: &ReadSlots) -> bool {
+        Arc::ptr_eq(&self.0, &slots.0)
+    }
+}
 impl Drop for ReadSlot {
     fn drop(&mut self) {
         self.0.used.fetch_sub(1, Ordering::AcqRel);

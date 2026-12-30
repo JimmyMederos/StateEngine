@@ -638,6 +638,186 @@ fn read_only_refuses_every_other_command_before_touching_a_home() -> Check {
     Ok(())
 }
 
+/// Protects: status reads its project and then the Chief of Staff in separate
+/// snapshots, and every way of opening the store reports the same saved facts,
+/// including those written since the last status.
+#[test]
+fn every_status_reports_the_same_chief_and_agents() -> Check {
+    let fx = Fixture::stopped("chief")?;
+    let saved = |status: &Value| {
+        let agents = status["agents"]["items"].as_array().map(|rows| {
+            let facts = |row: &Value| (row["name"].clone(), row["unread"].clone());
+            rows.iter().map(facts).collect::<Vec<_>>()
+        });
+        let chief = &status["chief"];
+        let facts = [
+            "agent_id",
+            "home_id",
+            "name",
+            "state",
+            "owner_unread",
+            "errors",
+        ];
+        (agents, facts.map(|fact| chief[fact].clone()))
+    };
+    let read_only = || fx.untouched(|| fx.ok(&["--read-only", "--json", "status"]));
+    assert!(read_only()?["chief"].is_null());
+
+    let chief = fx.ok(&["chief", "init", "--json"])?["home"]["chief"]["id"].clone();
+    for (round, agent) in ["second", "third"].into_iter().enumerate() {
+        fx.ok(&["agent", "add", agent, "--json"])?;
+        for _ in 0..=round {
+            fx.ok(&["msg", "send", agent, "hello", "--no-wake", "--json"])?;
+        }
+        let stopped = fx.ok(&["status", "--json"])?;
+        let (agents, facts) = saved(&stopped);
+        assert_eq!(facts[0], chief, "{stopped}");
+        let unread = agents.as_ref().and_then(|rows| {
+            let row = rows.iter().find(|(name, _)| name == agent)?;
+            row.1.as_u64()
+        });
+        assert_eq!(unread, Some(round as u64 + 1), "{stopped}");
+        assert_eq!(saved(&read_only()?), saved(&stopped));
+
+        fx.ok(&["up", "--json"])?;
+        assert_eq!(saved(&fx.ok(&["status", "--json"])?), saved(&stopped));
+        // A live store is read from a private copy instead.
+        let copied = fx.ok(&["--read-only", "--json", "status"])?;
+        assert_eq!(saved(&copied), saved(&stopped));
+        fx.no_copy_left()?;
+        fx.ok(&["down", "--json"])?;
+    }
+    Ok(())
+}
+
+/// This test's own host, paused until the value is dropped.
+#[cfg(target_os = "linux")]
+struct PausedHost {
+    pid: String,
+    /// When the process started, so a signal never reaches a later one that was
+    /// given the same number.
+    born: String,
+}
+#[cfg(target_os = "linux")]
+impl PausedHost {
+    /// The state and start time of process `pid`.
+    fn observe(pid: &str) -> Result<(String, String), Fault> {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
+        let (_, fields) = stat.rsplit_once(')').ok_or("no process name")?;
+        let mut fields = fields.split_whitespace().map(str::to_owned);
+        let state = fields.next().ok_or("no process state")?;
+        Ok((state, fields.nth(18).ok_or("no start time")?))
+    }
+
+    fn new(status: &Value) -> Result<Self, Fault> {
+        let pid = status["runtime"]["process"]["pid"].to_string();
+        let running = fs::read_link(format!("/proc/{pid}/exe"))?;
+        assert_eq!(running, fs::canonicalize(env!("CARGO_BIN_EXE_se"))?);
+        let (_, born) = Self::observe(&pid)?;
+        let host = Self { pid, born };
+        host.signal("-STOP")?;
+        let give_up = Instant::now() + Duration::from_secs(10);
+        while Self::observe(&host.pid)?.0 != "T" {
+            assert!(Instant::now() < give_up, "the host did not pause");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok(host)
+    }
+
+    fn signal(&self, signal: &str) -> Check {
+        if Self::observe(&self.pid)?.1 != self.born {
+            return Err(format!("process {} is no longer the host", self.pid).into());
+        }
+        let sent = Command::new("kill").args([signal, &self.pid]).status()?;
+        if !sent.success() {
+            return Err(format!("kill {signal} {}: {sent}", self.pid).into());
+        }
+        Ok(())
+    }
+}
+#[cfg(target_os = "linux")]
+impl Drop for PausedHost {
+    fn drop(&mut self) {
+        if let Err(error) = self.signal("-CONT") {
+            eprintln!("the paused host was not continued: {error}");
+        }
+    }
+}
+
+/// Wait until `status` has asked its paused host and, for a whole second of
+/// waiting for the answer, held no file of the store in `home`. It asks while
+/// its first snapshot is open, so having asked means it had opened the store.
+#[cfg(target_os = "linux")]
+fn wait_without_the_store(status: &mut std::process::Child, home: &Path) -> Check {
+    let handles = format!("/proc/{}/fd", status.id());
+    // The database, its log and its log index all begin like this.
+    let store_files = home.join("state.db");
+    let store_files = store_files.to_string_lossy();
+    let give_up = Instant::now() + Duration::from_secs(20);
+    let mut quiet_since = None;
+    loop {
+        if let Some(ended) = status.try_wait()? {
+            return Err(format!("status did not wait for its host: {ended}").into());
+        }
+        let (mut asked, mut store) = (false, None);
+        for handle in fs::read_dir(&handles)? {
+            match fs::read_link(handle?.path()) {
+                Ok(file) => {
+                    let name = file.to_string_lossy();
+                    asked |= name.starts_with("socket:");
+                    if name.starts_with(&*store_files) {
+                        store = Some(file.clone());
+                    }
+                }
+                // Closed since the folder was listed.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        if asked && store.is_none() {
+            let since = *quiet_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= Duration::from_secs(1) {
+                return Ok(());
+            }
+        } else {
+            quiet_since = None;
+        }
+        if Instant::now() >= give_up {
+            return Err(format!("asked the host: {asked}; store still open: {store:?}").into());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Protects: a status waiting for its host holds no handle on the store, so a
+/// host that stops or a restore that replaces the file meanwhile is not held up.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_status_waiting_for_its_host_has_closed_the_store() -> Check {
+    let fx = Fixture::stopped("wait")?;
+    fx.ok(&["chief", "init", "--json"])?;
+    fx.ok(&["up", "--json"])?;
+    let live = fx.ok(&["status", "--json"])?;
+    let host = PausedHost::new(&live)?;
+    // Every inherited handle is a pipe or a file, so its one socket is the request.
+    let mut status = fx
+        .command(&["status", "--json"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    let waited = wait_without_the_store(&mut status, &fx.home);
+    // Continue the host first: status then ends by itself, whatever was seen.
+    drop(host);
+    let answered = status.wait_with_output()?;
+    waited?;
+    assert!(answered.status.success(), "{answered:?}");
+    let answered: Value = serde_json::from_slice(&answered.stdout)?;
+    assert_eq!(answered["runtime"]["state"], "running", "{answered}");
+    assert_eq!(answered["chief"], live["chief"], "{answered}");
+    Ok(())
+}
+
 #[test]
 fn no_migrate_refuses_an_older_store_before_changing_anything() -> Check {
     let fx = Fixture::stopped("older-up")?;

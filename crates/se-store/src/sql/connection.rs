@@ -13,6 +13,9 @@ pub const MIN_SCHEMA: u32 = 1;
 /// once it reaches this size, so the trim after a restart frees only
 /// the overshoot and the file stays clear of the 64 MiB backup and cutoff limit.
 pub const WAL_KEEP_BYTES: u64 = 48 * 1024 * 1024;
+/// Compiled statements a connection keeps; never rows. One `se status` can reach
+/// fewer, so it never evicts a statement it needs again for the next agent.
+pub const CACHED_STATEMENTS: usize = 64;
 /// The writer owns explicit checkpoints. SQLite's implicit last-close
 /// checkpoint can otherwise unlink sidecars using a displaced pathname.
 pub(crate) fn explicit_checkpoints(db: &Connection) -> StoreResult<()> {
@@ -107,6 +110,11 @@ pub fn begin_snapshot(c: &Connection, path: &Path) -> StoreResult<()> {
     c.execute_batch("BEGIN")
         .map_err(|error| sqlite_context(error, path, StoreIoStage::BeginSnapshot))
 }
+/// Close an idle read connection, naming its store when that fails.
+pub fn close_read(c: Connection, path: &Path) -> StoreResult<()> {
+    c.close()
+        .map_err(|(_, e)| context(sql(e), path, StoreIoStage::ReadSnapshot))
+}
 pub fn info_at(c: &Connection, path: &Path) -> StoreResult<StoreInfo> {
     info(c).map_err(|error| context(error, path, StoreIoStage::HeaderReadback))
 }
@@ -121,8 +129,7 @@ pub fn configure(
             return Err(invalid("busy timeout exceeds 5000ms"));
         }
         c.busy_timeout(timeout).map_err(sql)?;
-        // Nine decoder queries use this bounded cache of SQL programs, never results.
-        c.set_prepared_statement_cache_capacity(32);
+        c.set_prepared_statement_cache_capacity(CACHED_STATEMENTS);
         c.execute_batch("PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; PRAGMA mmap_size=0; PRAGMA temp_store=FILE; PRAGMA cache_size=-512;").map_err(sql)?;
         if writable {
             let journal: String = c

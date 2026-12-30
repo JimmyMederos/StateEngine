@@ -72,11 +72,11 @@ pub struct SqliteSnapshot {
     mail_source_checked: std::cell::Cell<bool>,
     assignment_captain: std::cell::OnceCell<Option<Actor>>,
     assignment_floor_exists: std::cell::OnceCell<bool>,
-    recycle: Option<crate::read_phase_pool::Recycle>,
+    pub(crate) recycle: Option<crate::read_phase_pool::Recycle>,
     info: StoreInfo,
     scope: ReadScope,
     path: std::path::PathBuf,
-    _slot: crate::read_slots::ReadSlot,
+    pub(crate) _slot: crate::read_slots::ReadSlot,
     _local: PhantomData<Rc<()>>,
 }
 impl SqliteSnapshot {

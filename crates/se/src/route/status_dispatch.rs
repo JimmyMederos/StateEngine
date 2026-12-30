@@ -318,6 +318,8 @@ pub(super) fn dispatch(
     let defer_git = stopped_lock_held || defer_git_for_watch;
     #[cfg(not(any(windows, target_os = "macos")))]
     let defer_git = stopped_lock_held;
+    // The reads after this snapshot closes begin new snapshots on its connection.
+    let reads = reader.reuse_after(&mut snapshot);
     let result = super::status::observe_snapshot_watched(
         cx,
         &mut snapshot,
@@ -330,14 +332,8 @@ pub(super) fn dispatch(
             request: request.clone(),
             stopped_lock_held,
         },
-    );
-    #[cfg(any(windows, target_os = "macos"))]
-    let early = early_status(&pending, op, defer_git_for_watch && result.is_ok());
-    let result = result.and_then(|mut output| {
-        #[cfg(any(windows, target_os = "macos"))]
-        complete_deferred_status(cx, files, &mut output, &early, defer_git_for_watch);
-        #[cfg(not(any(windows, target_os = "macos")))]
-        let _ = &mut output;
+    )
+    .and_then(|output| {
         super::session_observation::prepare(
             output,
             &mut snapshot,
@@ -349,10 +345,20 @@ pub(super) fn dispatch(
         ask_daemon,
         execute::finish_read(result, snapshot.close().map_err(|e| store_error(&e))),
     )?;
+    let output = super::session_observation::finish(prepared, &cx.home).and_then(|output| {
+        let open = |scope| reads.snapshot(scope);
+        super::status::summarize(cx, open, output, &caller.admission)
+    });
+    // Every store read is done: close the database before waiting for the host,
+    // which may be stopping, or being replaced by a restore.
     let mut output = local_read(
         ask_daemon,
-        super::session_observation::finish(prepared, &cx.home),
+        execute::finish_read(output, reads.close().map_err(|e| store_error(&e))),
     )?;
+    #[cfg(any(windows, target_os = "macos"))]
+    let early = early_status(&pending, op, defer_git_for_watch);
+    #[cfg(any(windows, target_os = "macos"))]
+    complete_deferred_status(cx, files, &mut output, &early, defer_git_for_watch);
     // None means nothing was asked, so there is nothing to merge and no
     // invented error: a read that never needs the host behaves exactly as it
     // did before this overlap existed.
@@ -373,7 +379,7 @@ pub(super) fn dispatch(
     output = merge_daemon_observation(output, op, observed, ask_daemon)?;
     local_read(
         ask_daemon,
-        super::status::finish(cx, reader, output, &caller.admission),
+        super::status::finish(cx, output, &caller.admission),
     )
 }
 
