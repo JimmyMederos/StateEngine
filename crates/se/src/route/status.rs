@@ -3,7 +3,8 @@ use super::{execute, files::Files};
 use crate::bootstrap::Bootstrap;
 use se_core::{ops::*, scope, store_error::store_error};
 use se_store::{
-    Actor, Admission, MailDirection, MessageQuery, ReadStore, RuntimeOwnerHead, Scope, Snapshot,
+    Actor, Admission, MailDirection, MessageQuery, ReadScope, ReadStore, RuntimeOwnerHead, Scope,
+    Snapshot, StoreResult,
 };
 use se_types::{Read, Result};
 
@@ -24,7 +25,7 @@ pub fn observe<R: ReadStore>(
         Ok(value) => {
             closed?;
             let output = super::session_observation::finish(value, &cx.home)?;
-            finish(cx, reader, output, admission)
+            finish(cx, |scope| reader.snapshot(scope), output, admission)
         }
         Err(error) => Err(match closed {
             Ok(()) => error,
@@ -471,10 +472,11 @@ pub(super) fn merge_resources(runtime: &mut RuntimeView, observed: &Result<AnyOu
     }
 }
 
-/// Complete cross-project reads after the selected project's read pin closes.
-pub(super) fn finish<R: ReadStore>(
+/// Complete cross-project reads after the selected project's read pin closes,
+/// each in a fresh snapshot from `open`.
+pub(super) fn finish<S: Snapshot>(
     cx: &Bootstrap,
-    reader: &R,
+    open: impl Fn(ReadScope) -> StoreResult<S>,
     mut output: AnyOutput,
     admission: &Admission,
 ) -> Result<AnyOutput> {
@@ -503,7 +505,7 @@ pub(super) fn finish<R: ReadStore>(
         );
     }
     let summaries = se_host::project_summaries::Summaries {
-        open: |scope| reader.snapshot(scope),
+        open,
         admission,
         home: &cx.home,
         deadline: super::session_observation::deadline()?,

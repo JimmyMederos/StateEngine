@@ -107,6 +107,11 @@ pub fn begin_snapshot(c: &Connection, path: &Path) -> StoreResult<()> {
     c.execute_batch("BEGIN")
         .map_err(|error| sqlite_context(error, path, StoreIoStage::BeginSnapshot))
 }
+/// Close an idle read connection, naming its store when that fails.
+pub fn close_read(c: Connection, path: &Path) -> StoreResult<()> {
+    c.close()
+        .map_err(|(_, e)| context(sql(e), path, StoreIoStage::ReadSnapshot))
+}
 pub fn info_at(c: &Connection, path: &Path) -> StoreResult<StoreInfo> {
     info(c).map_err(|error| context(error, path, StoreIoStage::HeaderReadback))
 }
@@ -121,7 +126,8 @@ pub fn configure(
             return Err(invalid("busy timeout exceeds 5000ms"));
         }
         c.busy_timeout(timeout).map_err(sql)?;
-        // Nine decoder queries use this bounded cache of SQL programs, never results.
+        // A bounded cache of compiled SQL, never of results. One status compiles
+        // about 24 distinct decoder and per-agent statements, so none is evicted.
         c.set_prepared_statement_cache_capacity(32);
         c.execute_batch("PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; PRAGMA mmap_size=0; PRAGMA temp_store=FILE; PRAGMA cache_size=-512;").map_err(sql)?;
         if writable {

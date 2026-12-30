@@ -1,8 +1,10 @@
 //! Bounded idle connections; transactions and authority never survive a phase.
-use crate::{error::*, *};
+use crate::{error::*, open::SqliteReader, read::SqliteSnapshot, *};
 use rusqlite::Connection;
 use std::{
+    cell::Cell,
     path::Path,
+    rc::Rc,
     sync::{Arc, Mutex, MutexGuard},
 };
 
@@ -17,7 +19,7 @@ type OpenIdentity = fn(&Path) -> StoreResult<Box<dyn ReadConnectionIdentity>>;
 /// A host-owned cache of idle connections bounded by the reader's shared slots.
 /// Each checkout starts a new transaction and validates its header. Callers must
 /// reread generation and credentials on that transaction before admitting work.
-/// Ordinary readers and CLI phases keep their physical-close behavior.
+/// Ordinary readers keep their physical-close behavior.
 #[derive(Clone)]
 pub struct ReadPhasePool(Arc<Pool>);
 struct Pool {
@@ -30,8 +32,10 @@ struct State {
     idle: Vec<Connection>,
     identity: Option<Arc<dyn ReadConnectionIdentity>>,
 }
-pub(crate) struct Recycle {
-    pool: ReadPhasePool,
+/// Where an ended phase leaves its idle connection.
+pub(crate) enum Recycle {
+    Pool(ReadPhasePool),
+    Command(IdleConnection),
 }
 impl SqliteReader {
     /// Construct a host-owned idle cache sharing this reader's capacity budget.
@@ -120,7 +124,7 @@ impl ReadPhasePool {
             .map_err(|error| identity.validate(&reader.path).err().unwrap_or(error))?;
         // Every checkout proves custody after SQLite established its snapshot.
         identity.validate(&reader.path)?;
-        phase.recycle = Some(Recycle { pool: self.clone() });
+        phase.recycle = Some(Recycle::Pool(self.clone()));
         Ok(phase)
     }
     /// Seal checkout and close every idle handle before releasing host custody.
@@ -158,13 +162,65 @@ impl ReadPhasePool {
 }
 impl Recycle {
     /// The next checkout revalidates a retained connection after its snapshot.
-    pub(crate) fn release(self, db: Connection) -> StoreResult<()> {
-        let mut state = self.pool.state()?;
-        if !state.closed && state.idle.len() < self.pool.0.reader.slots.capacity() {
+    pub(crate) fn release(self, db: Connection, path: &Path) -> StoreResult<()> {
+        let pool = match self {
+            Self::Pool(pool) => pool,
+            Self::Command(idle) => {
+                return idle
+                    .replace(Some(db))
+                    .map_or(Ok(()), |other| crate::connection::close_read(other, path));
+            }
+        };
+        let mut state = pool.state()?;
+        if !state.closed && state.idle.len() < pool.0.reader.slots.capacity() {
             state.idle.push(db);
             return Ok(());
         }
         drop(state);
-        self.pool.close_connection(db)
+        pool.close_connection(db)
+    }
+}
+
+type IdleConnection = Rc<Cell<Option<Connection>>>;
+
+/// Fresh snapshots on one reader's already open connection.
+///
+/// Only the connection and its compiled statements are kept. Closing a snapshot
+/// ends its transaction and returns its reader slot; the next one begins a new
+/// transaction and rereads the store header and the native file identity.
+pub struct ReadReuse<'a> {
+    reader: &'a SqliteReader,
+    idle: IdleConnection,
+}
+
+impl SqliteReader {
+    /// Keep the connection of `snapshot`, which this reader opened, once it closes.
+    pub fn reuse_after(&self, snapshot: &mut SqliteSnapshot) -> ReadReuse<'_> {
+        let idle = IdleConnection::default();
+        snapshot.recycle = Some(Recycle::Command(Rc::clone(&idle)));
+        ReadReuse { reader: self, idle }
+    }
+}
+
+impl ReadReuse<'_> {
+    /// Begin a new read. A connection that no longer matches the named store is
+    /// closed, and the ordinary open reports what it finds there.
+    pub fn snapshot(&self, scope: ReadScope) -> StoreResult<SqliteSnapshot> {
+        let mut phase = match self.idle.take().filter(|db| self.reader.reusable(db)) {
+            Some(db) => {
+                let slot = self.reader.slots.acquire()?;
+                self.reader.read_phase_on(slot, db)?
+            }
+            None => self.reader.read_phase()?,
+        };
+        phase.recycle = Some(Recycle::Command(Rc::clone(&self.idle)));
+        phase.into_snapshot(scope)
+    }
+
+    /// Close the kept connection, reporting a failure to close it.
+    pub fn close(self) -> StoreResult<()> {
+        self.idle.take().map_or(Ok(()), |db| {
+            crate::connection::close_read(db, &self.reader.path)
+        })
     }
 }

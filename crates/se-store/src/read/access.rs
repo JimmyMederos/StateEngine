@@ -12,6 +12,20 @@ impl SqliteSnapshot {
         }
         context(mapped, &self.path, StoreIoStage::ReadSnapshot)
     }
+    /// One optional row of a statement that listings repeat for every agent.
+    /// The connection keeps the compiled statement, never the row it returned.
+    pub(super) fn cached_row<T>(
+        &self,
+        sql: &str,
+        params: impl rusqlite::Params,
+        read: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    ) -> StoreResult<Option<T>> {
+        self.db
+            .prepare_cached(sql)
+            .and_then(|mut statement| statement.query_row(params, read))
+            .optional()
+            .map_err(|error| self.read_sql(error))
+    }
     pub(super) fn event_seq(&self, id: &EventId) -> StoreResult<Option<i64>> {
         let s = scope_key(&self.db, &self.scope.admission.scope, false)?;
         let key = key(&self.db, "event", id.as_str(), &s, false)?;
@@ -315,33 +329,26 @@ impl SqliteSnapshot {
         agent: &AgentId,
         load: &dyn Fn(i64) -> StoreResult<StoredEvent>,
     ) -> StoreResult<Read<ProjectionRecord>> {
-        let row: Option<(u64, i64)> = self
-            .db
-            .query_row(
-                "SELECT revision,last_seq FROM profiles WHERE project_id=? AND agent_id=?",
-                rusqlite::params![p, a],
-                |r| {
-                    Ok((
-                        crate::sql_value::value(r, 0)?,
-                        crate::sql_value::value(r, 1)?,
-                    ))
-                },
-            )
-            .optional()
-            .map_err(|error| self.read_sql(error))?;
+        let row: Option<(u64, i64)> = self.cached_row(
+            "SELECT revision,last_seq FROM profiles WHERE project_id=? AND agent_id=?",
+            rusqlite::params![p, a],
+            |r| {
+                Ok((
+                    crate::sql_value::value(r, 0)?,
+                    crate::sql_value::value(r, 1)?,
+                ))
+            },
+        )?;
         let Some((revision, seq)) = row else {
             return Ok(self.absent("profiles"));
         };
         let original = if revision > 1 {
             let first = self
-                .db
-                .query_row(
+                .cached_row(
                     "SELECT e.seq FROM events e INDEXED BY events_scope_seq JOIN aux_data a ON a.event_seq=e.seq WHERE e.project_id=?1 AND e.seq>=COALESCE((SELECT first_seq FROM principals WHERE project_id=?1 AND principal_id=?3),0) AND e.seq<?4 AND e.kind='profile.saved' AND e.entity_revision=1 AND json_extract(a.facts,'$.agent')=?2 ORDER BY e.seq ASC LIMIT 1",
                     rusqlite::params![p, agent.as_str(), a, seq],
                     |r| r.get::<_, i64>(0),
-                )
-                .optional()
-                .map_err(|error| self.read_sql(error))?;
+                )?;
             let Some(first_seq) = first else {
                 return Err(fail(
                     StoreErrorCode::Unreadable,
@@ -370,24 +377,20 @@ impl SqliteSnapshot {
         original: Option<&str>,
         load: &dyn Fn(i64) -> StoreResult<StoredEvent>,
     ) -> StoreResult<Read<ProjectionRecord>> {
-        let row: Option<(u64, i64, Option<i64>)> = self
-            .db
-            .query_row(
-                &format!(
-                    "SELECT revision,last_seq,{} FROM {table} WHERE {filter}",
-                    original.unwrap_or("NULL")
-                ),
-                keys,
-                |r| {
-                    Ok((
-                        crate::sql_value::value(r, 0)?,
-                        crate::sql_value::value(r, 1)?,
-                        crate::sql_value::value(r, 2)?,
-                    ))
-                },
-            )
-            .optional()
-            .map_err(|error| self.read_sql(error))?;
+        let row: Option<(u64, i64, Option<i64>)> = self.cached_row(
+            &format!(
+                "SELECT revision,last_seq,{} FROM {table} WHERE {filter}",
+                original.unwrap_or("NULL")
+            ),
+            keys,
+            |r| {
+                Ok((
+                    crate::sql_value::value(r, 0)?,
+                    crate::sql_value::value(r, 1)?,
+                    crate::sql_value::value(r, 2)?,
+                ))
+            },
+        )?;
         match row {
             None => Ok(self.absent(table)),
             Some((revision, seq, first)) => Ok(Read::Present {

@@ -115,6 +115,15 @@ impl SqliteReader {
             ReadMode::Ordinary | ReadMode::Stopped | ReadMode::Idle { .. } => &self.path,
         }
     }
+    /// Whether an idle connection may serve another snapshot. An immutable one
+    /// never notices a log, so it serves only while no sidecar exists.
+    pub(crate) fn reusable(&self, db: &Connection) -> bool {
+        let sees_changes = match &self.mode {
+            ReadMode::Ordinary | ReadMode::Idle { .. } | ReadMode::Copied(_) => true,
+            ReadMode::Stopped => self.mode.immutable(&self.path),
+        };
+        sees_changes && self.validate_connection(db, true).is_ok()
+    }
     pub(crate) fn bind_identity(&mut self) -> StoreResult<()> {
         self.identity = Some(
             se_proc::NativeFileIdentity::observe(&self.path)

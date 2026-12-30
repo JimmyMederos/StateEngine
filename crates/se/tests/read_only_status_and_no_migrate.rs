@@ -638,6 +638,58 @@ fn read_only_refuses_every_other_command_before_touching_a_home() -> Check {
     Ok(())
 }
 
+/// Protects: status reads its project and then the Chief of Staff in separate
+/// snapshots, and every way of opening the store reports the same saved facts,
+/// including those written since the last status.
+#[test]
+fn every_status_reports_the_same_chief_and_agents() -> Check {
+    let fx = Fixture::stopped("chief")?;
+    let saved = |status: &Value| {
+        let agents = status["agents"]["items"].as_array().map(|rows| {
+            let facts = |row: &Value| (row["name"].clone(), row["unread"].clone());
+            rows.iter().map(facts).collect::<Vec<_>>()
+        });
+        let chief = &status["chief"];
+        let facts = [
+            "agent_id",
+            "home_id",
+            "name",
+            "state",
+            "owner_unread",
+            "errors",
+        ];
+        (agents, facts.map(|fact| chief[fact].clone()))
+    };
+    let read_only = || fx.untouched(|| fx.ok(&["--read-only", "--json", "status"]));
+    assert!(read_only()?["chief"].is_null());
+
+    let chief = fx.ok(&["chief", "init", "--json"])?["home"]["chief"]["id"].clone();
+    for (round, agent) in ["second", "third"].into_iter().enumerate() {
+        fx.ok(&["agent", "add", agent, "--json"])?;
+        for _ in 0..=round {
+            fx.ok(&["msg", "send", agent, "hello", "--no-wake", "--json"])?;
+        }
+        let stopped = fx.ok(&["status", "--json"])?;
+        let (agents, facts) = saved(&stopped);
+        assert_eq!(facts[0], chief, "{stopped}");
+        let unread = agents.as_ref().and_then(|rows| {
+            let row = rows.iter().find(|(name, _)| name == agent)?;
+            row.1.as_u64()
+        });
+        assert_eq!(unread, Some(round as u64 + 1), "{stopped}");
+        assert_eq!(saved(&read_only()?), saved(&stopped));
+
+        fx.ok(&["up", "--json"])?;
+        assert_eq!(saved(&fx.ok(&["status", "--json"])?), saved(&stopped));
+        // A live store is read from a private copy instead.
+        let copied = fx.ok(&["--read-only", "--json", "status"])?;
+        assert_eq!(saved(&copied), saved(&stopped));
+        fx.no_copy_left()?;
+        fx.ok(&["down", "--json"])?;
+    }
+    Ok(())
+}
+
 #[test]
 fn no_migrate_refuses_an_older_store_before_changing_anything() -> Check {
     let fx = Fixture::stopped("older-up")?;

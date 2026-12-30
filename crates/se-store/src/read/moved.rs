@@ -81,14 +81,11 @@ impl SqliteSnapshot {
         let scope = scope_key(&self.db, &self.scope.admission.scope, false)?;
         let key = key(&self.db, "agent", agent.as_str(), &scope, false)?;
         let closed: Option<i64> = self
-            .db
-            .query_row(
+            .cached_row(
                 "SELECT retired_seq FROM principals WHERE project_id=? AND principal_id=?",
                 rusqlite::params![project, key],
                 |row| row.get(0),
-            )
-            .optional()
-            .map_err(|error| self.read_sql(error))?
+            )?
             .flatten();
         let Some(closed) = closed else {
             return Ok(None);

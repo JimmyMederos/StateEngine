@@ -318,6 +318,8 @@ pub(super) fn dispatch(
     let defer_git = stopped_lock_held || defer_git_for_watch;
     #[cfg(not(any(windows, target_os = "macos")))]
     let defer_git = stopped_lock_held;
+    // The reads after this snapshot closes begin new snapshots on its connection.
+    let reads = reader.reuse_after(&mut snapshot);
     let result = super::status::observe_snapshot_watched(
         cx,
         &mut snapshot,
@@ -371,9 +373,11 @@ pub(super) fn dispatch(
     .flatten();
     super::status::host_peers(&mut output, observed.as_ref(), &caller.admission);
     output = merge_daemon_observation(output, op, observed, ask_daemon)?;
+    let result =
+        super::status::finish(cx, |scope| reads.snapshot(scope), output, &caller.admission);
     local_read(
         ask_daemon,
-        super::status::finish(cx, reader, output, &caller.admission),
+        execute::finish_read(result, reads.close().map_err(|e| store_error(&e))),
     )
 }
 

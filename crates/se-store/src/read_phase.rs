@@ -262,18 +262,16 @@ impl ReadPhase {
     }
 
     /// End the read pin before returning its capacity. Ordinary phases close
-    /// physically; a host admission phase may return its idle connection to its pool.
+    /// physically; a host admission phase may return its idle connection to its
+    /// pool, and a command may keep its own for its next snapshot.
     /// Early errors and unwinding also drop the connection and its transaction.
     pub fn close(self) -> StoreResult<()> {
         self.db
             .execute_batch("ROLLBACK")
             .map_err(|e| context(sql(e), &self.path, StoreIoStage::ReadSnapshot))?;
         match self.recycle {
-            Some(recycle) => recycle.release(self.db),
-            None => self
-                .db
-                .close()
-                .map_err(|(_, e)| context(sql(e), &self.path, StoreIoStage::ReadSnapshot)),
+            Some(recycle) => recycle.release(self.db, &self.path),
+            None => connection::close_read(self.db, &self.path),
         }
     }
 

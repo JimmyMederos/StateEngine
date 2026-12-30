@@ -11,15 +11,12 @@ impl SqliteSnapshot {
         if self.info.schema_version < 17 {
             return Ok(false);
         }
-        self.db
-            .query_row(
-                "SELECT retired_seq IS NOT NULL FROM principals WHERE project_id=? AND principal_id=?",
-                crate::sql_value::sql_params![project, agent],
-                |r| r.get::<_, bool>(0),
-            )
-            .optional()
-            .map_err(|error| self.read_sql(error))
-            .map(|row| row.unwrap_or(false))
+        self.cached_row(
+            "SELECT retired_seq IS NOT NULL FROM principals WHERE project_id=? AND principal_id=?",
+            crate::sql_value::sql_params![project, agent],
+            |r| r.get::<_, bool>(0),
+        )
+        .map(|row| row.unwrap_or(false))
     }
 
     pub(super) fn read_active_ephemeral_agents(
