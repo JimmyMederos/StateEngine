@@ -6,6 +6,8 @@
 //!   and live IPC, and `committed: "yes"` (never `"no"`) on post-commit
 //!   `delegate.start` failures and replays, and
 //! - `se mcp --stdio --as <agent> --no-role` plus `"mcp.no_role"` capability.
+#[path = "../../test-support/directory.rs"]
+mod directory;
 #[path = "../../test-support/provider_home.rs"]
 mod provider_home;
 
@@ -29,7 +31,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 type Check = Result<(), Box<dyn std::error::Error>>;
@@ -104,24 +106,14 @@ fn read_line_timeout(
 }
 
 struct Fixture {
-    root: PathBuf,
+    root: directory::PrivateDirectory,
     home: PathBuf,
 }
 
 impl Fixture {
-    fn new(label: &str) -> Result<Self, Box<dyn std::error::Error>> {
-        let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "se-lease-mcp-{label}-{}-{nonce}",
-            std::process::id()
-        ));
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            fs::DirBuilder::new().mode(0o700).create(&root)?;
-        }
-        #[cfg(not(unix))]
-        fs::create_dir_all(&root)?;
+    fn new() -> Result<Self, Box<dyn std::error::Error>> {
+        se_proc::initialize_file_creation_owner()?;
+        let root = directory::private_directory()?;
         Ok(Self {
             home: root.join("home"),
             root,
@@ -193,7 +185,6 @@ impl Fixture {
 impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = self.run(&self.root, &["down", "--json"]);
-        let _ = fs::remove_dir_all(&self.root);
     }
 }
 
@@ -311,7 +302,7 @@ fn run_while_lock_held(
 
 #[test]
 fn stopped_home_transient_lock_waits_for_config_down_up_and_foreground() -> Check {
-    let fx = Fixture::new("transient-lock")?;
+    let fx = Fixture::new()?;
     let repo = fx.make_repo("repo")?;
     fx.json(&repo, &["init", "--no-provider-mcp"])?;
 
@@ -361,7 +352,7 @@ fn stopped_home_transient_lock_waits_for_config_down_up_and_foreground() -> Chec
 
 #[test]
 fn concurrent_stopped_status_all_does_not_fail_config_set_or_up() -> Check {
-    let fx = Fixture::new("status-vs-up")?;
+    let fx = Fixture::new()?;
     let repo = fx.make_repo("repo")?;
     fx.json(&repo, &["init", "--no-provider-mcp"])?;
 
@@ -369,7 +360,7 @@ fn concurrent_stopped_status_all_does_not_fail_config_set_or_up() -> Check {
     let starting = Arc::new(AtomicBool::new(false));
     let stop_bg = Arc::clone(&stop);
     let starting_bg = Arc::clone(&starting);
-    let root = fx.root.clone();
+    let root = fx.root.to_path_buf();
     let home = fx.home.clone();
     let cwd = repo.clone();
     let poller = std::thread::spawn(move || -> Result<(), String> {
@@ -417,7 +408,7 @@ fn concurrent_stopped_status_all_does_not_fail_config_set_or_up() -> Check {
 
 #[test]
 fn pre_write_state_conflicts_report_committed_no_on_cli_and_ipc() -> Check {
-    let fx = Fixture::new("committed-no")?;
+    let fx = Fixture::new()?;
     let repo = fx.make_repo("repo")?;
     let init = fx.json(&repo, &["init", "--no-provider-mcp"])?;
     let project_id = init["project"]["id"]
@@ -626,7 +617,7 @@ fn verify_live_ipc_conflicts(
 fn post_commit_delegate_failure_and_replay_never_report_committed_no() -> Check {
     use std::os::unix::fs::PermissionsExt;
 
-    let fx = Fixture::new("post-commit-delegate")?;
+    let fx = Fixture::new()?;
     let repo = fx.make_repo("repo")?;
     fx.json(&repo, &["init", "--no-provider-mcp"])?;
 
@@ -756,7 +747,7 @@ fn mcp_initialize_instructions(
 
 #[test]
 fn mcp_as_no_role_omits_saved_role_preserving_identity_and_project_instructions() -> Check {
-    let fx = Fixture::new("mcp-no-role")?;
+    let fx = Fixture::new()?;
     let repo = fx.make_repo("repo")?;
     let init = fx.json(&repo, &["init", "--no-provider-mcp"])?;
     let project_id = init["project"]["id"]

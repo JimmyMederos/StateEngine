@@ -9,6 +9,9 @@
 //! - unauthenticated `-32000` surfaces `muse login`, `muse auth set --api-key-stdin`, and `META_API_KEY`
 //! - `[delegation].allow = ["muse"]` shorthand resolves cleanly to ACP
 
+#[cfg(any(target_os = "linux", windows))]
+#[path = "../../test-support/directory.rs"]
+mod directory;
 #[path = "../../test-support/provider_home.rs"]
 mod provider_home;
 
@@ -16,15 +19,10 @@ use se_config::config_policy::ConfigFile;
 use se_types::Provider;
 #[cfg(any(target_os = "linux", windows))]
 use serde_json::Value;
-#[cfg(target_os = "linux")]
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 #[cfg(any(target_os = "linux", windows))]
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    process::Command,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::{fs, path::Path, process::Command};
+#[cfg(target_os = "linux")]
+use std::{os::unix::fs::PermissionsExt, path::PathBuf};
 #[cfg(target_os = "linux")]
 use std::{
     thread,
@@ -34,17 +32,12 @@ use std::{
 type Check = Result<(), Box<dyn std::error::Error>>;
 
 #[cfg(any(target_os = "linux", windows))]
-struct TempRoot(PathBuf);
+struct TempRoot(directory::PrivateDirectory);
 #[cfg(any(target_os = "linux", windows))]
 impl TempRoot {
-    fn new(label: &str) -> Result<Self, Box<dyn std::error::Error>> {
-        let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-        let path = std::env::temp_dir().join(format!("se-{label}-{}-{nonce}", std::process::id()));
-        #[cfg(target_os = "linux")]
-        fs::DirBuilder::new().mode(0o700).create(&path)?;
-        #[cfg(windows)]
-        fs::create_dir_all(&path)?;
-        Ok(Self(path))
+    fn new() -> Result<Self, Box<dyn std::error::Error>> {
+        se_proc::initialize_file_creation_owner()?;
+        Ok(Self(directory::private_directory()?))
     }
     fn path(&self) -> &Path {
         &self.0
@@ -61,7 +54,6 @@ impl Drop for TempRoot {
             .env_remove("SE_HOME")
             .args(["--home", &home.display().to_string(), "down"])
             .output();
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -428,7 +420,7 @@ fn verify_stop_and_resume_re_enforces_prompt_unmatched(
 #[cfg(target_os = "linux")]
 #[test]
 fn muse_init_locked_fails_closed() -> Check {
-    let temp = TempRoot::new("muse-locked")?;
+    let temp = TempRoot::new()?;
     let home = temp.path().join("home");
     let repo = temp.path().join("repo");
     let bin = temp.path().join("bin");
@@ -457,7 +449,7 @@ fn muse_init_locked_fails_closed() -> Check {
 #[cfg(target_os = "linux")]
 #[test]
 fn muse_first_class_mode_model_no_auto_update_outside_edit_and_resume() -> Check {
-    let temp = TempRoot::new("muse-e2e")?;
+    let temp = TempRoot::new()?;
     let home = temp.path().join("home");
     let repo = temp.path().join("repo");
     let bin = temp.path().join("bin");
@@ -550,7 +542,7 @@ fn muse_first_class_mode_model_no_auto_update_outside_edit_and_resume() -> Check
 #[cfg(target_os = "linux")]
 #[test]
 fn muse_unauthenticated_launch_surfaces_login_and_api_key_remedy() -> Check {
-    let temp = TempRoot::new("muse-unauth")?;
+    let temp = TempRoot::new()?;
     let home = temp.path().join("home");
     let repo = temp.path().join("repo");
     let bin = temp.path().join("bin");
@@ -665,7 +657,7 @@ fn probe_configured_muse(
 #[cfg(windows)]
 #[test]
 fn muse_windows_init_persists_launcher_and_follows_version_rotation() -> Check {
-    let temp = TempRoot::new("muse-win-rot")?;
+    let temp = TempRoot::new()?;
     let home = temp.path().join("home");
     let repo = temp.path().join("repo");
     let bin = temp.path().join("bin");

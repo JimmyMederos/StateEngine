@@ -359,6 +359,7 @@ fn windows_junction_escape_and_leaf_replacement_custody() -> TestResult {
     repo.write("src/foo.rs", "pub fn stalefootoken() {}\n")?;
     repo.write("sub/keep.rs", "pub fn subkeeptoken() {}\n")?;
     repo.add_junction("escaped_dir", outside.path())?;
+    repo.add_junction("escaped_dir_2", outside.path())?;
     repo.add_junction("sub/.gitignore", outside.path())?;
 
     let root = IndexSourceRoot::open(repo.path())?;
@@ -367,7 +368,14 @@ fn windows_junction_escape_and_leaf_replacement_custody() -> TestResult {
         !discovery.complete && discovery.links.len() >= 2 && discovery.unreadable_ignore_files >= 1
     );
     assert!(!discovery.files.iter().any(|p| p.starts_with("escaped_dir")));
-    for path in ["escaped_dir/leaked.rs", "escaped_dir", "sub/.gitignore"] {
+    assert!(!discovery.files.iter().any(|p| p.starts_with("sub/")));
+    for path in [
+        "escaped_dir/leaked.rs",
+        "escaped_dir",
+        "escaped_dir_2/leaked.rs",
+        "escaped_dir_2",
+        "sub/.gitignore",
+    ] {
         let r = root.read_guarded_file(path)?;
         let o = root.open_guarded_file(path)?;
         assert!(matches!(r, GuardedRead::Refused) && matches!(o, GuardedOpen::Refused));

@@ -457,7 +457,25 @@ impl std::error::Error for RetainedStartup {}
 
 #[cfg(test)]
 mod tests {
+    use crate::route::files::{DirectLease, Files, setup_lock};
     use se_proc::{AgentTreeBasis, AgentTreeMatch};
+    use std::time::{Duration, Instant};
+
+    fn locked_home() -> Result<(Files, std::fs::File), Box<dyn std::error::Error>> {
+        se_proc::initialize_file_creation_owner()?;
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().simple().to_string());
+        let files = Files::create(&dir)?;
+        let held = setup_lock(&files)?.ok_or("expected initial setup_lock")?;
+        Ok((files, held))
+    }
+
+    fn direct_identity() -> se_store::LeaseIdentity {
+        se_store::LeaseIdentity {
+            store: None,
+            generation: 1,
+            mode: se_store::LeaseMode::DirectClient,
+        }
+    }
 
     /// Every agent-tree relation, including an unobservable persistent job,
     /// refuses an automatic start and names the owner's `se up`; no relation
@@ -494,32 +512,13 @@ mod tests {
     #[test]
     fn acquire_setup_returns_none_promptly_when_endpoint_appears_mid_wait()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
-        use crate::route::files::{DirectLease, Files, setup_lock};
-        use std::{
-            sync::{
-                Arc,
-                atomic::{AtomicBool, Ordering},
-            },
-            time::{Duration, Instant},
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
         };
 
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "se-files-lease-midwait-{}-{nonce}",
-            std::process::id()
-        ));
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
-        }
-        #[cfg(not(unix))]
-        std::fs::create_dir_all(&dir)?;
-
-        let files = Files::create(&dir)?;
-        let held = setup_lock(&files)?.ok_or("expected initial setup_lock")?;
+        let (files, held) = locked_home()?;
+        let dir = files.0.root().to_path_buf();
         let done = Arc::new(AtomicBool::new(false));
         let done_bg = Arc::clone(&done);
         let endpoint = dir.join("endpoint.json");
@@ -535,16 +534,11 @@ mod tests {
         });
 
         let started = Instant::now();
-        let identity = se_store::LeaseIdentity {
-            store: None,
-            generation: 1,
-            mode: se_store::LeaseMode::DirectClient,
-        };
-        let got = DirectLease::acquire_setup(files, identity)?;
+        let got = DirectLease::acquire_setup(files, direct_identity())?;
         let elapsed = started.elapsed();
         done.store(true, Ordering::Release);
         bg.join().map_err(|_| "lock holder panicked")??;
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(&dir)?;
 
         assert!(
             got.is_none(),
@@ -560,41 +554,18 @@ mod tests {
     #[test]
     fn acquire_within_honors_short_wait_when_locked_without_endpoint()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
-        use crate::route::files::{DirectLease, Files, setup_lock};
-        use std::time::{Duration, Instant};
-
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "se-files-lease-shortwait-{}-{nonce}",
-            std::process::id()
-        ));
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
-        }
-        #[cfg(not(unix))]
-        std::fs::create_dir_all(&dir)?;
-
-        let files = Files::create(&dir)?;
-        let held = setup_lock(&files)?.ok_or("expected initial setup_lock")?;
+        let (files, held) = locked_home()?;
+        let dir = files.0.root().to_path_buf();
         let started = Instant::now();
-        let identity = se_store::LeaseIdentity {
-            store: None,
-            generation: 1,
-            mode: se_store::LeaseMode::DirectClient,
-        };
         let got = DirectLease::acquire_within(
             files,
             &dir.join("runtime.lock"),
-            identity,
+            direct_identity(),
             Duration::from_millis(50),
         )?;
         let elapsed = started.elapsed();
         drop(held);
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(&dir)?;
 
         assert!(got.is_none());
         assert!(

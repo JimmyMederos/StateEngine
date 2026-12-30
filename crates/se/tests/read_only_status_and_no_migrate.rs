@@ -1,6 +1,8 @@
 //! Real-binary checks that `se --read-only status` and `se up --no-migrate`
 //! leave a shared state home exactly as they found it, whichever release wrote
 //! it: every entry, its bytes and its modification time.
+#[path = "../../test-support/directory.rs"]
+mod directory;
 #[path = "../../se-store/tests/support/historical_schema.rs"]
 mod historical_schema;
 #[path = "support/home_snapshot.rs"]
@@ -16,7 +18,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::atomic::{AtomicBool, Ordering},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 type Fault = Box<dyn std::error::Error>;
@@ -28,28 +30,20 @@ struct Outcome {
 }
 
 struct Fixture {
-    root: PathBuf,
+    root: directory::PrivateDirectory,
     home: PathBuf,
     repo: PathBuf,
 }
 
 impl Fixture {
     /// A private root whose state home does not exist yet.
-    fn empty(label: &str) -> Result<Self, Fault> {
-        Self::named(label, "home")
+    fn empty() -> Result<Self, Fault> {
+        Self::named("home")
     }
 
-    fn named(label: &str, home: &str) -> Result<Self, Fault> {
-        let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-        let root =
-            std::env::temp_dir().join(format!("se-ro-{label}-{}-{nonce}", std::process::id()));
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            fs::DirBuilder::new().mode(0o700).create(&root)?;
-        }
-        #[cfg(not(unix))]
-        fs::create_dir_all(&root)?;
+    fn named(home: &str) -> Result<Self, Fault> {
+        se_proc::initialize_file_creation_owner()?;
+        let root = directory::private_directory()?;
         let repo = root.join("alpha");
         fs::create_dir(&repo)?;
         fs::create_dir(root.join("tmp"))?;
@@ -61,8 +55,8 @@ impl Fixture {
     }
 
     /// A stopped home with one project, written by this build.
-    fn stopped(label: &str) -> Result<Self, Fault> {
-        Self::empty(label)?.set_up()
+    fn stopped() -> Result<Self, Fault> {
+        Self::empty()?.set_up()
     }
 
     fn set_up(self) -> Result<Self, Fault> {
@@ -202,7 +196,6 @@ impl Drop for Fixture {
         if self.home.join("endpoint.json").exists() {
             let _ = self.command(&["down"]).output();
         }
-        let _ = fs::remove_dir_all(&self.root);
     }
 }
 
@@ -222,7 +215,7 @@ fn assert_schema(status: &Value, recorded: u32, supported: u32, compatibility: &
 
 #[test]
 fn read_only_status_leaves_a_stopped_home_untouched() -> Check {
-    let fx = Fixture::stopped("stopped")?;
+    let fx = Fixture::stopped()?;
     let current = fx.recorded_schema()?;
     // Accepted on either side of the subcommand, for one project and for all.
     for args in [
@@ -255,7 +248,7 @@ fn read_only_status_leaves_a_stopped_home_untouched() -> Check {
 #[test]
 fn read_only_status_reads_a_home_it_may_not_write() -> Check {
     use std::os::unix::fs::PermissionsExt;
-    let fx = Fixture::stopped("mode-0500")?;
+    let fx = Fixture::stopped()?;
     let current = fx.recorded_schema()?;
     fs::set_permissions(&fx.home, fs::Permissions::from_mode(0o500))?;
     let status = fx.untouched(|| fx.ok(&["--read-only", "--json", "status", "--all"]));
@@ -268,7 +261,7 @@ fn read_only_status_reads_a_home_it_may_not_write() -> Check {
 
 #[test]
 fn read_only_status_reports_an_older_schema_without_migrating() -> Check {
-    let fx = Fixture::stopped("older-status")?;
+    let fx = Fixture::stopped()?;
     let (older, current) = fx.to_previous_schema()?;
     let status = fx.untouched(|| fx.ok(&["--read-only", "--json", "status", "--all"]))?;
     assert_schema(&status, older, current, "migration-required");
@@ -283,7 +276,7 @@ fn read_only_status_reports_an_older_schema_without_migrating() -> Check {
 
 #[test]
 fn read_only_status_reports_a_newer_schema_it_cannot_read() -> Check {
-    let fx = Fixture::stopped("newer-status")?;
+    let fx = Fixture::stopped()?;
     let current = fx.recorded_schema()?;
     fx.rewrite(|db| db.pragma_update(None, "user_version", current + 1))?;
     let status = fx.untouched(|| fx.ok(&["--read-only", "--json", "status", "--all"]))?;
@@ -305,7 +298,7 @@ fn read_only_status_reports_a_newer_schema_it_cannot_read() -> Check {
 
 #[test]
 fn a_missing_home_stays_missing() -> Check {
-    let fx = Fixture::empty("missing")?;
+    let fx = Fixture::empty()?;
     let status = fx.ok(&["--read-only", "--json", "status", "--all"])?;
     assert_eq!(status["schema_compatibility"], "absent", "{status}");
     assert!(status.get("schema_version").is_none(), "{status}");
@@ -323,7 +316,7 @@ fn a_missing_home_stays_missing() -> Check {
 
 #[test]
 fn read_only_status_survives_configuration_it_cannot_use() -> Check {
-    let fx = Fixture::stopped("config")?;
+    let fx = Fixture::stopped()?;
     let current = fx.recorded_schema()?;
     let config = fx.home.join("config.toml");
     let mut text = fs::read_to_string(&config)?;
@@ -343,13 +336,8 @@ fn read_only_status_survives_configuration_it_cannot_use() -> Check {
 
     // A home without a store names the fault to a person as well.
     fs::remove_dir_all(&fx.home)?;
-    let empty = Fixture::empty("config-only")?;
-    fs::create_dir(&empty.home)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&empty.home, fs::Permissions::from_mode(0o700))?;
-    }
+    let empty = Fixture::empty()?;
+    drop(se_proc::NativeStateFiles::create(&empty.home)?);
     fs::write(empty.home.join("config.toml"), "[from_a_later_release]\n")?;
     let human = empty.untouched(|| Ok(empty.command(&["--read-only", "status"]).output()?))?;
     let text = String::from_utf8(human.stdout)?;
@@ -360,7 +348,7 @@ fn read_only_status_survives_configuration_it_cannot_use() -> Check {
 
 #[test]
 fn read_only_status_reads_a_crashed_writers_log_in_place() -> Check {
-    let fx = Fixture::stopped("crashed")?;
+    let fx = Fixture::stopped()?;
     fx.crash_after_adding("late-worker")?;
     let index = fx.home.join("state.db-shm");
     assert!(index.exists());
@@ -377,7 +365,7 @@ fn read_only_status_reads_a_crashed_writers_log_in_place() -> Check {
 
 #[test]
 fn read_only_status_reads_beside_a_running_host() -> Check {
-    let fx = Fixture::stopped("live")?;
+    let fx = Fixture::stopped()?;
     let current = fx.recorded_schema()?;
     fx.ok(&["up", "--json"])?;
     fx.ok(&["agent", "add", "live-worker", "--json"])?;
@@ -450,7 +438,7 @@ fn open_and_close_until(stop: &AtomicBool, home: &Path) -> Result<u32, String> {
 
 #[test]
 fn read_only_status_never_recreates_a_log_a_stopping_host_removed() -> Check {
-    let fx = Fixture::stopped("closing")?;
+    let fx = Fixture::stopped()?;
     let stop = AtomicBool::new(false);
     let (closes, read) = std::thread::scope(|scope| {
         let writer = scope.spawn(|| open_and_close_until(&stop, &fx.home));
@@ -473,7 +461,7 @@ fn read_only_status_never_recreates_a_log_a_stopping_host_removed() -> Check {
 
 #[test]
 fn a_missing_runtime_lock_is_not_waited_for() -> Check {
-    let fx = Fixture::stopped("no-lock")?;
+    let fx = Fixture::stopped()?;
     fs::remove_file(fx.home.join("runtime.lock"))?;
     let started = Instant::now();
     let refused = fx.untouched(|| fx.refused(&["--read-only", "--json", "status", "--all"]))?;
@@ -487,7 +475,7 @@ fn a_missing_runtime_lock_is_not_waited_for() -> Check {
 #[cfg(unix)]
 #[test]
 fn a_private_copy_never_goes_inside_the_home() -> Check {
-    let fx = Fixture::stopped("temp-inside")?;
+    let fx = Fixture::stopped()?;
     fx.crash_after_adding("late-worker")?;
     let inside = fx.home.join("tmp");
     fs::create_dir_all(&inside)?;
@@ -505,7 +493,7 @@ fn a_private_copy_never_goes_inside_the_home() -> Check {
 #[cfg(unix)]
 #[test]
 fn a_home_path_with_uri_characters_reads_the_same_store() -> Check {
-    let fx = Fixture::named("uri", "ho?me #1 100%25&immutable=0")?.set_up()?;
+    let fx = Fixture::named("ho?me #1 100%25&immutable=0")?.set_up()?;
     let status = fx.untouched(|| fx.ok(&["--read-only", "--json", "status", "--all"]))?;
     assert!(status.to_string().contains("alpha"), "{status}");
     let (older, _) = fx.to_previous_schema()?;
@@ -516,7 +504,7 @@ fn a_home_path_with_uri_characters_reads_the_same_store() -> Check {
 
 #[test]
 fn a_store_without_a_schema_version_is_reported_as_unsupported() -> Check {
-    let fx = Fixture::stopped("version-zero")?;
+    let fx = Fixture::stopped()?;
     let current = fx.recorded_schema()?;
     fx.rewrite(|db| db.pragma_update(None, "user_version", 0))?;
     let status = fx.untouched(|| fx.ok(&["--read-only", "--json", "status", "--all"]))?;
@@ -530,7 +518,7 @@ fn a_store_without_a_schema_version_is_reported_as_unsupported() -> Check {
 
 #[test]
 fn read_only_status_as_the_chief_of_staff_leaves_the_home_untouched() -> Check {
-    let fx = Fixture::stopped("chief")?;
+    let fx = Fixture::stopped()?;
     fx.ok(&["chief", "init", "--name", "boss", "--json"])?;
     fx.ok(&["up", "--json"])?;
     fx.ok(&["down", "--json"])?;
@@ -562,7 +550,7 @@ fn read_only_status_as_the_chief_of_staff_leaves_the_home_untouched() -> Check {
 #[cfg(feature = "remote")]
 #[test]
 fn read_only_refuses_remote_owner_commands_before_a_host_starts() -> Check {
-    let fx = Fixture::stopped("remote")?;
+    let fx = Fixture::stopped()?;
     let grant = se_types::RemoteGrantId::from_parts(1_700_000_000_000, [9; 10])?.to_string();
     let commands: [&[&str]; 9] = [
         &["remote", "disable"],
@@ -599,7 +587,7 @@ fn read_only_refuses_remote_owner_commands_before_a_host_starts() -> Check {
 
 #[test]
 fn read_only_refuses_every_other_command_before_touching_a_home() -> Check {
-    let fx = Fixture::stopped("refusals")?;
+    let fx = Fixture::stopped()?;
     let commands: [&[&str]; 9] = [
         &["init"],
         &["up"],
@@ -632,7 +620,7 @@ fn read_only_refuses_every_other_command_before_touching_a_home() -> Check {
     let mcp = fx.untouched(|| Ok(fx.command(&["--read-only", "mcp"]).output()?))?;
     assert!(!mcp.status.success());
 
-    let missing = Fixture::empty("refusals-missing")?;
+    let missing = Fixture::empty()?;
     missing.refused(&["--read-only", "--json", "init"])?;
     assert!(!missing.home.exists());
     Ok(())
@@ -643,7 +631,7 @@ fn read_only_refuses_every_other_command_before_touching_a_home() -> Check {
 /// including those written since the last status.
 #[test]
 fn every_status_reports_the_same_chief_and_agents() -> Check {
-    let fx = Fixture::stopped("chief")?;
+    let fx = Fixture::stopped()?;
     let saved = |status: &Value| {
         let agents = status["agents"]["items"].as_array().map(|rows| {
             let facts = |row: &Value| (row["name"].clone(), row["unread"].clone());
@@ -794,7 +782,7 @@ fn wait_without_the_store(status: &mut std::process::Child, home: &Path) -> Chec
 #[cfg(target_os = "linux")]
 #[test]
 fn a_status_waiting_for_its_host_has_closed_the_store() -> Check {
-    let fx = Fixture::stopped("wait")?;
+    let fx = Fixture::stopped()?;
     fx.ok(&["chief", "init", "--json"])?;
     fx.ok(&["up", "--json"])?;
     let live = fx.ok(&["status", "--json"])?;
@@ -820,7 +808,7 @@ fn a_status_waiting_for_its_host_has_closed_the_store() -> Check {
 
 #[test]
 fn no_migrate_refuses_an_older_store_before_changing_anything() -> Check {
-    let fx = Fixture::stopped("older-up")?;
+    let fx = Fixture::stopped()?;
     let (older, current) = fx.to_previous_schema()?;
     // A routine backup already exists; start from a home that has none.
     let backups = fx.home.join("backups");
@@ -872,7 +860,7 @@ fn no_migrate_refuses_an_older_store_before_changing_anything() -> Check {
 
 #[test]
 fn the_named_backup_exists_and_belongs_to_this_store() -> Check {
-    let fx = Fixture::stopped("backups")?;
+    let fx = Fixture::stopped()?;
     fx.ok(&["agent", "add", "second-generation", "--json"])?;
     fx.ok(&["up", "--json"])?;
     fx.ok(&["down", "--json"])?;
@@ -892,7 +880,7 @@ fn the_named_backup_exists_and_belongs_to_this_store() -> Check {
     assert_eq!(named()?["state"], "absent");
 
     // A folder copied from another home holds nothing of this store.
-    let other = Fixture::stopped("backups-other")?;
+    let other = Fixture::stopped()?;
     let backups = fx.home.join("backups");
     fs::remove_dir_all(&backups)?;
     fs::rename(other.home.join("backups"), &backups)?;
@@ -904,7 +892,7 @@ fn the_named_backup_exists_and_belongs_to_this_store() -> Check {
 
 #[test]
 fn no_migrate_refuses_a_newer_store_with_both_versions() -> Check {
-    let fx = Fixture::stopped("newer-up")?;
+    let fx = Fixture::stopped()?;
     let current = fx.recorded_schema()?;
     fx.rewrite(|db| db.pragma_update(None, "user_version", current + 1))?;
     for args in [
@@ -922,7 +910,7 @@ fn no_migrate_refuses_a_newer_store_with_both_versions() -> Check {
 
 #[test]
 fn a_damaged_store_shows_its_recovery_steps_exactly_once() -> Check {
-    let fx = Fixture::stopped("damaged")?;
+    let fx = Fixture::stopped()?;
     let mut bytes = fs::read(fx.database())?;
     bytes
         .get_mut(..16)

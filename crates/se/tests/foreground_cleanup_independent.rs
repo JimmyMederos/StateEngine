@@ -11,7 +11,7 @@ use std::{
     path::PathBuf,
     process::{Child, Command, Output, Stdio},
     sync::mpsc,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 type Check<T = ()> = Result<T, Box<dyn Error>>;
 struct Fixture {
@@ -26,13 +26,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Check<Self> {
         se_proc::initialize_file_creation_owner()?;
-        let root = std::env::temp_dir().join(format!(
-            "se-foreground-review-{}-{}",
-            std::process::id(),
-            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
-        ));
-        drop(se_proc::NativeStateFiles::create(&root)?);
-        let root = PrivateDirectory::adopt(root);
+        let root = directory::private_directory()?;
         let image = root.join(if cfg!(windows) { "se.exe" } else { "se" });
         fs::copy(env!("CARGO_BIN_EXE_se"), &image)?;
         let f = Self {

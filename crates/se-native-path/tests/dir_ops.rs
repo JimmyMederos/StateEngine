@@ -662,9 +662,11 @@ fn only_this_user_opens(path: &Path) -> Check {
         unsafe { SecurityDescriptor::query(file.as_raw_handle(), SE_FILE_OBJECT, ASKED) }?;
     let user = ProcessUser::current().map_err(|error| format!("{error:?}"))?;
     let sid = user.text();
-    assert_eq!(
-        descriptor.sddl(ASKED)?,
-        format!("O:{sid}D:P(A;;FA;;;{sid})")
-    );
+    let actual = descriptor.sddl(ASKED)?;
+    // Windows can render the built-in local Administrator as LA in both positions.
+    let local_admin = sid.starts_with("S-1-5-21-") && sid.ends_with("-500");
+    if !(local_admin && actual == "O:LAD:P(A;;FA;;;LA)") {
+        assert_eq!(actual, format!("O:{sid}D:P(A;;FA;;;{sid})"));
+    }
     Ok(())
 }

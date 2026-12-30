@@ -337,8 +337,8 @@ fn concurrent_initializers_converge_on_one_permanent_winner() -> Check {
 #[test]
 fn exclusive_status_lock_refuses_when_absent_or_shared_locked() -> Check {
     let home = Home::new()?;
-    let files = files::Files::create_or_adopt_empty(&home.0)?;
-    let lock_path = home.0.join("runtime.lock");
+    let files = files::Files::create_or_adopt_empty(&home.state())?;
+    let lock_path = home.state().join("runtime.lock");
     assert!(files::DirectLease::try_exclusive_lock_if_present(&files, &lock_path).is_none());
     assert!(!lock_path.exists(), "must never create runtime.lock");
 

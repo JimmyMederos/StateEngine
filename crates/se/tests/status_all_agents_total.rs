@@ -14,7 +14,7 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
     process::{Command, Output},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 type Fault = Box<dyn std::error::Error>;
@@ -29,9 +29,11 @@ struct TempHome {
 }
 
 impl TempHome {
-    fn new(label: &str) -> Result<Self, Fault> {
-        let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-        let root = env::temp_dir().join(format!("se-{label}-{}-{nonce}", std::process::id()));
+    fn new() -> Result<Self, Fault> {
+        se_proc::initialize_file_creation_owner()?;
+        let mut nonce = [0; 8];
+        se_proc::fill_entropy(&mut nonce)?;
+        let root = env::temp_dir().join(se_types::hex_lower(&nonce));
         create_private_dir(&root)?;
         let home = root.join("home");
         let outside = root.join("outside");
@@ -155,7 +157,7 @@ fn create_private_dir(path: &Path) -> Result<(), Fault> {
     }
     #[cfg(not(unix))]
     {
-        fs::create_dir_all(path)?;
+        fs::create_dir(path)?;
     }
     Ok(())
 }
@@ -558,7 +560,7 @@ fn project_status_schema_includes_agents_total() -> Check {
 #[test]
 fn stopped_and_read_only_status_all_counts_lasting_agents_in_git_repos_without_invoking_git()
 -> Check {
-    let fx = TempHome::new("status-all-stopped")?;
+    let fx = TempHome::new()?;
     let alpha = fx.root.join("alpha");
     let empty = fx.root.join("empty");
     create_private_dir(&alpha)?;
@@ -648,7 +650,7 @@ for raw in sys.stdin:
 
     #[test]
     fn live_status_all_counts_lasting_agents_with_running_helpers_without_invoking_git() -> Check {
-        let mut fx = TempHome::new("status-all-live")?;
+        let mut fx = TempHome::new()?;
         let alpha = fx.root.join("alpha");
         let empty = fx.root.join("empty");
         create_private_dir(&alpha)?;

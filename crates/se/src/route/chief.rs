@@ -275,3 +275,38 @@ fn refuse_seat_project(
     }
     Ok(())
 }
+
+#[cfg(all(test, unix))]
+#[test]
+fn project_seat_wins_over_chief_through_a_directory_alias()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    use std::{fs, os::unix::fs::symlink};
+    let root = std::env::temp_dir().join(uuid::Uuid::new_v4().simple().to_string());
+    drop(super::files::Files::create(&root)?);
+    let home = root.join("h");
+    let repo = root.join("repo");
+    let alias = root.join("alias");
+    fs::create_dir(&repo)?;
+    symlink(&repo, &alias)?;
+    let run = |args: &[&str]| {
+        let mut command = vec!["se".into(), "--home".into(), home.clone().into_os_string()];
+        command.extend(args.iter().map(std::ffi::OsString::from));
+        crate::run(command, super::execute::dispatch)
+    };
+    let path = repo.to_str().ok_or("repo")?;
+    let init = [
+        "init",
+        "--repo",
+        path,
+        "--no-provider-mcp",
+        "--agent",
+        "boss",
+    ];
+    assert_eq!(run(&init)?, 0);
+    assert_eq!(run(&["chief", "init", "--name", "boss"])?, 0);
+    assert!(seat(&home, "boss", &root)?.is_some());
+    let through_alias = seat(&home, "boss", &alias)?;
+    fs::remove_dir_all(root)?;
+    assert!(through_alias.is_none());
+    Ok(())
+}

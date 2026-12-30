@@ -48,10 +48,21 @@ pub fn snapshot(root: &Path) -> std::io::Result<BTreeMap<PathBuf, Entry>> {
                 waiting.push(child?.path());
             }
         }
-        let sha256 = metadata
-            .is_file()
-            .then(|| fs::read(&path).map(|bytes| Sha256::digest(bytes).into()))
-            .transpose()?;
+        let sha256 = if metadata.is_file() {
+            match fs::read(&path) {
+                Ok(bytes) => Some(Sha256::digest(bytes).into()),
+                // A running Windows host holds a mandatory byte-range lock.
+                #[cfg(windows)]
+                Err(error)
+                    if path == root.join("runtime.lock") && error.raw_os_error() == Some(33) =>
+                {
+                    None
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
+        };
         entries.insert(
             path,
             Entry {

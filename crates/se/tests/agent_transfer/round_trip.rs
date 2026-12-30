@@ -250,7 +250,7 @@ fn a_full_bundle_passes_through_a_running_host_unchanged() -> Check {
 /// every turn of it is counted.
 #[test]
 fn history_that_does_not_fit_is_counted_not_dropped() -> Check {
-    let home = Home::new("long-home")?;
+    let home = Home::new("long")?;
     let mut first = bundle("talker");
     first["history"] = conversation(1999, "short");
     home.json(&["agent", "import", &save(&home, "first.json", &first)?])?;
@@ -265,7 +265,8 @@ fn history_that_does_not_fit_is_counted_not_dropped() -> Check {
             }),
         )?;
     }
-    home.publish(
+    home.up()?;
+    home.publish_hosted(
         &row,
         "huge",
         json!({
@@ -273,6 +274,7 @@ fn history_that_does_not_fit_is_counted_not_dropped() -> Check {
             "content_sha256": "0".repeat(64), "body_omitted_bytes": 9,
         }),
     )?;
+    home.down()?;
     let out = home.json(&["agent", "export", "talker"])?;
     assert_eq!(
         (&out["turns"], &out["omitted"]["older"]),

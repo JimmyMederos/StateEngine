@@ -175,10 +175,12 @@ def main():
     arguments = parser.parse_args()
     arguments.output.mkdir(mode=0o700, parents=True, exist_ok=True)
     results = []
-    for case in ['structured-observations', 'plain-log', 'nested-json',
-                 'escaped-json-key', 'escaped-json-path']:
+    # Keep the state home below the Windows socket limit, including the user folder.
+    cases = ['structured-observations', 'plain-log', 'nested-json',
+             'escaped-json-key', 'escaped-json-path']
+    for index, case in enumerate(cases):
         try:
-            check(arguments.output / case, str(Path(arguments.se).resolve()), case)
+            check(arguments.output / str(index), str(Path(arguments.se).resolve()), case)
             results.append(dict(case=case, passed=True))
         except (AssertionError, OSError, ValueError, subprocess.SubprocessError) as error:
             results.append(dict(case=case, passed=False, error=str(error)))

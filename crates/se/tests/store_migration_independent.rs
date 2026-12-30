@@ -379,6 +379,7 @@ fn the_host_writer_refuses_an_older_store_it_may_not_migrate() -> Check {
         matches!(refused.detail, StoreDetail::NeedsMigration { found: 4, .. }),
         "{refused:?}"
     );
+    drop(lease);
     assert_eq!(home_snapshot::snapshot(home)?, before);
     Ok(())
 }
