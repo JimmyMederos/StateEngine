@@ -1,26 +1,21 @@
 //! Real-binary verification for `se init` root Python test detection and
 //! re-running `se init --preset <locked|default|full>` in both direct and
 //! live-host modes.
+#[path = "../../test-support/directory.rs"]
+mod directory;
 #[path = "../../test-support/provider_home.rs"]
 mod provider_home;
 
 use serde_json::Value;
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    process::Command,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::{fs, path::Path, process::Command};
 
 type Check = Result<(), Box<dyn std::error::Error>>;
 
-struct TempRoot(PathBuf);
+struct TempRoot(directory::PrivateDirectory);
 impl TempRoot {
-    fn new(label: &str) -> Result<Self, Box<dyn std::error::Error>> {
-        let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-        let path = std::env::temp_dir().join(format!("se-{label}-{}-{nonce}", std::process::id()));
-        fs::create_dir_all(&path)?;
-        Ok(Self(path))
+    fn new() -> Result<Self, Box<dyn std::error::Error>> {
+        se_proc::initialize_file_creation_owner()?;
+        Ok(Self(directory::private_directory()?))
     }
     fn path(&self) -> &Path {
         &self.0
@@ -32,7 +27,6 @@ impl Drop for TempRoot {
         cmd.args(["--home", &self.0.join("home").display().to_string(), "down"]);
         provider_home::isolate(&mut cmd, &self.0);
         let _ = cmd.output();
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -100,7 +94,7 @@ fn saved_profile(
 
 #[test]
 fn direct_reinit_updates_preset_and_detects_root_python_tests() -> Check {
-    let root = TempRoot::new("init-preset-direct")?;
+    let root = TempRoot::new()?;
     let home = root.path().join("home");
     let repo = root.path().join("pyrepo");
     fs::create_dir_all(&repo)?;
@@ -187,7 +181,7 @@ fn direct_reinit_updates_preset_and_detects_root_python_tests() -> Check {
 #[test]
 fn init_creates_all_builtin_profiles_for_owner_even_under_max_preset() -> Check {
     // Plain `se init` creates locked, default, and full so `config set` works immediately.
-    let root = TempRoot::new("init-all-builtins")?;
+    let root = TempRoot::new()?;
     let home = root.path().join("home");
     let repo = root.path().join("repo");
     fs::create_dir_all(&repo)?;
@@ -223,7 +217,7 @@ fn init_creates_all_builtin_profiles_for_owner_even_under_max_preset() -> Check 
     // Use an isolated fixture root and repo so Claude's local MCP entry for `repo`
     // (registered to `home` above when `claude` is on PATH) does not collide with
     // the separate `home_def` init.
-    let root_def = TempRoot::new("init-all-builtins-default")?;
+    let root_def = TempRoot::new()?;
     let home_def = root_def.path().join("home");
     let repo_def = root_def.path().join("repo");
     fs::create_dir_all(&repo_def)?;
@@ -254,7 +248,7 @@ fn init_under_max_preset_default_still_allows_owner_full_profile_and_preset() ->
     // Even with [delegation].max_preset = "default" set before first init,
     // init creates all built-in profiles so the Owner stays uncapped for
     // `se agent add --profile full` and `se init --preset full`.
-    let root = TempRoot::new("init-owner-full-under-max-preset")?;
+    let root = TempRoot::new()?;
     let repo = root.path().join("repo");
     fs::create_dir_all(&repo)?;
     se_proc::initialize_file_creation_owner()?;
@@ -378,7 +372,7 @@ fn verify_direct_locked_and_default_transitions(root: &Path, home: &Path, repo: 
 #[cfg(target_os = "linux")]
 #[test]
 fn live_host_reinit_persists_and_applies_preset_without_restart() -> Check {
-    let root = TempRoot::new("init-preset-live")?;
+    let root = TempRoot::new()?;
     let home = root.path().join("home");
     let repo = root.path().join("repo");
     fs::create_dir_all(&repo)?;
@@ -480,7 +474,7 @@ fn live_host_reinit_persists_and_applies_preset_without_restart() -> Check {
 #[cfg(target_os = "linux")]
 #[test]
 fn live_init_missing_harness_refuses_without_writing_preset_and_shorthands_stay_live() -> Check {
-    let root = TempRoot::new("init-preset-atomic")?;
+    let root = TempRoot::new()?;
     let home = root.path().join("home");
     let repo = root.path().join("repo");
     fs::create_dir_all(&repo)?;
@@ -578,7 +572,7 @@ fn live_init_missing_harness_refuses_without_writing_preset_and_shorthands_stay_
 #[cfg(target_os = "linux")]
 #[test]
 fn live_host_upgrades_legacy_non_bypass_full_profile_on_explicit_init() -> Check {
-    let root = TempRoot::new("init-legacy-full-live")?;
+    let root = TempRoot::new()?;
     let home = root.path().join("home");
     let repo = root.path().join("repo");
     fs::create_dir_all(&repo)?;
@@ -674,7 +668,7 @@ fn live_host_upgrades_legacy_non_bypass_full_profile_on_explicit_init() -> Check
 
 #[test]
 fn plain_reinit_backfills_missing_builtin_profiles_without_changing_defaults() -> Check {
-    let root = TempRoot::new("init-plain-backfill")?;
+    let root = TempRoot::new()?;
     let home = root.path().join("home");
     let repo = root.path().join("repo");
     fs::create_dir_all(&repo)?;
@@ -735,7 +729,7 @@ fn plain_reinit_backfills_missing_builtin_profiles_without_changing_defaults() -
 
 #[test]
 fn init_provider_codex_writes_codex_as_launch_provider() -> Check {
-    let root = TempRoot::new("init-provider-codex")?;
+    let root = TempRoot::new()?;
     let home = root.path().join("home");
     let repo = root.path().join("repo");
     fs::create_dir_all(&repo)?;
@@ -794,7 +788,7 @@ fn init_provider_codex_writes_codex_as_launch_provider() -> Check {
 
 #[test]
 fn init_provider_on_existing_home_preserves_launch_provider() -> Check {
-    let root = TempRoot::new("init-provider-existing-home")?;
+    let root = TempRoot::new()?;
     let home = root.path().join("home");
     let repo1 = root.path().join("repo1");
     let repo2 = root.path().join("repo2");

@@ -4,6 +4,8 @@
 //! - side-effect-free `se status` / `se status --all` on a cleanly stopped home
 //!   without creating `-wal`/`-shm` or empty directories, and
 //! - honest WAL readback when an uncheckpointed `state.db-wal` is present.
+#[path = "../../test-support/directory.rs"]
+mod directory;
 #[path = "../../test-support/provider_home.rs"]
 mod provider_home;
 
@@ -25,30 +27,20 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::{Arc, atomic::AtomicBool},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 type Check = Result<(), Box<dyn std::error::Error>>;
 
 struct Fixture {
-    root: PathBuf,
+    root: directory::PrivateDirectory,
     home: PathBuf,
 }
 
 impl Fixture {
-    fn new(label: &str) -> Result<Self, Box<dyn std::error::Error>> {
-        let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "se-init-status-{label}-{}-{nonce}",
-            std::process::id()
-        ));
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            fs::DirBuilder::new().mode(0o700).create(&root)?;
-        }
-        #[cfg(not(unix))]
-        fs::create_dir_all(&root)?;
+    fn new() -> Result<Self, Box<dyn std::error::Error>> {
+        se_proc::initialize_file_creation_owner()?;
+        let root = directory::private_directory()?;
         Ok(Self {
             home: root.join("home"),
             root,
@@ -136,7 +128,6 @@ impl Drop for Fixture {
         if self.home.join("endpoint.json").exists() {
             let _ = self.run(&self.root, &["down"]);
         }
-        let _ = fs::remove_dir_all(&self.root);
     }
 }
 
@@ -179,7 +170,7 @@ fn connect_owner(
 #[test]
 fn init_no_config_write_preserves_config_toml_direct_and_live() -> Check {
     // 1. Fresh home with --no-config-write must not create config.toml at all.
-    let fresh = Fixture::new("fresh-no-cfg")?;
+    let fresh = Fixture::new()?;
     let fresh_repo = fresh.make_repo("repo-fresh")?;
     let fresh_out = fresh.json(
         &fresh_repo,
@@ -201,7 +192,7 @@ fn init_no_config_write_preserves_config_toml_direct_and_live() -> Check {
     fresh.json(&fresh_repo, &["down"])?;
 
     // 2. Existing home with a minimal config.toml that omits built-in profiles.
-    let fx = Fixture::new("existing-no-cfg")?;
+    let fx = Fixture::new()?;
     let repo1 = fx.make_repo("repo-one")?;
     let repo2 = fx.make_repo("repo-two")?;
     let repo3 = fx.make_repo("repo-three")?;
@@ -424,7 +415,7 @@ fn verify_live_ipc_no_config_write(
 
 #[test]
 fn stopped_status_leaves_clean_home_untouched_and_reads_uncheckpointed_wal() -> Check {
-    let fx = Fixture::new("stopped-status")?;
+    let fx = Fixture::new()?;
     let repo1 = fx.make_repo("alpha")?;
     let repo2 = fx.make_repo("beta")?;
     let repo3 = fx.make_repo("gamma")?;
@@ -520,7 +511,7 @@ fn stopped_status_leaves_clean_home_untouched_and_reads_uncheckpointed_wal() -> 
 
 #[test]
 fn stopped_status_and_concurrent_direct_writer_never_corrupt_or_contend() -> Check {
-    let fx = Fixture::new("concurrent-status-writer")?;
+    let fx = Fixture::new()?;
     let repo = fx.make_repo("alpha")?;
 
     fx.json(&repo, &["init", "--no-provider-mcp", "--name", "alpha"])?;
@@ -558,7 +549,7 @@ fn stopped_status_and_concurrent_direct_writer_never_corrupt_or_contend() -> Che
     // `se status --all` on a stopped home: neither crashes, corrupts SQLite, nor
     // spuriously fails against the brief exclusive status lock.
     let home_for_writer = fx.home.clone();
-    let root_for_writer = fx.root.clone();
+    let root_for_writer = fx.root.to_path_buf();
     let repo_for_writer = repo.clone();
     let writer = std::thread::spawn(move || -> Result<(), String> {
         for i in 0..6 {
@@ -615,7 +606,7 @@ fn stopped_status_and_concurrent_direct_writer_never_corrupt_or_contend() -> Che
 fn init_post_commit_failures_report_committed_yes() -> Check {
     // 1. Direct `se init` where provider MCP setup fails AFTER project registration commits
     // must report `committed: "yes"` (never `"no"`) even on `usage-invalid-value`.
-    let fx = Fixture::new("init-post-commit")?;
+    let fx = Fixture::new()?;
     let repo_direct = fx.make_repo("mcp-fail-direct")?;
     let repo_live = fx.make_repo("mcp-fail-live")?;
     let broken_codex = fx.root.join("broken-codex");
@@ -672,7 +663,7 @@ fn init_post_commit_failures_report_committed_yes() -> Check {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let fx_ro = Fixture::new("init-ro-cfg")?;
+        let fx_ro = Fixture::new()?;
         let repo_ro = fx_ro.make_repo("ro-cfg-direct")?;
         let ro_dir = fx_ro.root.join("ro-cfg-dir");
         fs::create_dir_all(&ro_dir)?;
@@ -712,7 +703,7 @@ fn init_post_commit_failures_report_committed_yes() -> Check {
 
 #[test]
 fn se_up_waits_for_transient_exclusive_status_lock_on_stopped_home() -> Check {
-    let fx = Fixture::new("up-vs-status-lock")?;
+    let fx = Fixture::new()?;
     let repo = fx.make_repo("repo")?;
     fx.json(&repo, &["init", "--no-provider-mcp"])?;
 

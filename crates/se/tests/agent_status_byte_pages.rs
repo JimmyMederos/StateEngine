@@ -151,6 +151,7 @@ fn saved_agents_past_one_byte_budget_page_through_every_agent() -> Check {
 }
 
 const OBSERVED_AGENTS: usize = 101;
+const PAGE_BYTES: u32 = 192 * 1024;
 
 /// Protects: native observation enlarges saved rows after the store page is
 /// cut, so the direct CLI and the hosted runtime both cut the observed page
@@ -161,10 +162,7 @@ fn observed_agent_list_pages_cut_at_their_final_bytes() -> Check {
     let f = Fixture::new()?;
     let root = f.home.join("repository");
     std::fs::create_dir(&root)?;
-    // Observation adds this home to each row's resume command twice, and the
-    // longest names and models bring the saved rows near one page's bytes.
-    let home = &f.home.join("observed-state-".repeat(8)).join("state");
-    std::fs::create_dir_all(home.parent().ok_or("state parent")?)?;
+    let home = &f.options.state_directory;
     // Cargo hard-links its binary; the runtime `se up` starts requires a
     // single-link image, as an installed archive provides.
     let image = &f.home.join(format!("se{}", std::env::consts::EXE_SUFFIX));
@@ -172,15 +170,15 @@ fn observed_agent_list_pages_cut_at_their_final_bytes() -> Check {
     let _host_guard =
         host_guard::HostGuard::arm(command(image, home, &root, &["down"]), home, false)?;
     let initialized = call(image, home, &root, &["init", "--name", "observed-pages"])?;
-    seed_observed_agents(&f.home, home, &initialized)?;
-    let direct = list_every_agent(image, home, &root)?;
+    let saved_count = seed_observed_agents(&f.home, home, &initialized)?;
+    let direct = list_every_agent(image, home, &root, saved_count)?;
     // Hosted Windows runners forbid job breakaway, so there the test owns a
     // foreground host as its child instead of starting a detached one.
     #[cfg(windows)]
     let host = foreground_host::ForegroundHost::start(command(image, home, &root, &[]), home)?;
     #[cfg(not(windows))]
     call(image, home, &root, &["up"])?;
-    let hosted = list_every_agent(image, home, &root);
+    let hosted = list_every_agent(image, home, &root, saved_count);
     call(image, home, &root, &["down"])?;
     #[cfg(windows)]
     host.wait()?;
@@ -198,7 +196,11 @@ fn observed_agent_list_pages_cut_at_their_final_bytes() -> Check {
 
 /// Saves the observed agents through the real create operation in this
 /// process: one CLI process per agent outlasts the test timeout on Windows.
-fn seed_observed_agents(root: &Path, home: &Path, initialized: &serde_json::Value) -> Check {
+fn seed_observed_agents(
+    root: &Path,
+    home: &Path,
+    initialized: &serde_json::Value,
+) -> Result<usize, Box<dyn std::error::Error>> {
     let mut seed = Fixture::at(root.to_owned(), home.to_owned())?;
     seed.owner = initialized["owner"]["human_id"]
         .as_str()
@@ -237,7 +239,9 @@ fn seed_observed_agents(root: &Path, home: &Path, initialized: &serde_json::Valu
             provider: None,
             model: Some(model.clone()),
             profile: None,
-            role: None,
+            // Keep saved rows near the byte limit so observation (including
+            // the resume command) pushes them over even with a short home.
+            role: Some("r".repeat(256)),
             idempotency_key: IdempotencyKey::new(format!("observed-page-agent-{index}"))?,
             external: false,
             temporary: false,
@@ -256,8 +260,17 @@ fn seed_observed_agents(root: &Path, home: &Path, initialized: &serde_json::Valu
         };
         direct.append(batch, &*lease)?;
     }
+    // Compare against the actual saved page: a row-limit split alone would
+    // also return multiple pages for this many agents.
+    let mut snapshot = direct.snapshot(seed.scoped(Visibility::Owner))?;
+    let mut cx = Cx {
+        read: &mut snapshot,
+        admission: &admission,
+    };
+    let saved = agent_status::page(budget(100, PAGE_BYTES, None)?, &mut cx)?;
+    snapshot.close()?;
     direct.close()?;
-    Ok(())
+    Ok(saved.items().len())
 }
 
 /// Pages `agent list --limit 100` to its end; each agent appears exactly once.
@@ -265,6 +278,7 @@ fn list_every_agent(
     image: &Path,
     home: &Path,
     root: &Path,
+    saved_count: usize,
 ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
     let (mut seen, mut cursor, mut pages) = (Vec::new(), None::<String>, 0);
     loop {
@@ -276,6 +290,13 @@ fn list_every_agent(
         let items = page["items"].as_array().ok_or("agent page items")?;
         pages += 1;
         assert!(!items.is_empty(), "page {pages} made no progress: {page}");
+        assert!(serde_json::to_vec(items)?.len() <= PAGE_BYTES as usize);
+        if pages == 1 {
+            assert!(
+                items.len() < saved_count,
+                "observation must shorten the saved page of {saved_count} rows"
+            );
+        }
         for item in items {
             seen.push(item["id"].as_str().ok_or("agent id")?.to_owned());
         }

@@ -1,6 +1,8 @@
 //! Reviewer-owned public setup/removal regression; no provider account is used.
 #![cfg(any(target_os = "linux", windows))]
 
+#[path = "../../test-support/directory.rs"]
+mod directory;
 #[path = "support/installation_claim_guard.rs"]
 mod installation_claim_guard;
 #[path = "../../test-support/provider_home.rs"]
@@ -11,27 +13,9 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::{Command, Output},
-    time::{SystemTime, UNIX_EPOCH},
 };
 type Check = Result<(), Box<dyn Error>>;
 
-struct Scratch(PathBuf);
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        if let Err(error) = fs::remove_dir_all(&self.0) {
-            eprintln!("cannot remove owned settings fixture: {error}");
-        }
-    }
-}
-fn scratch() -> Result<Scratch, Box<dyn Error>> {
-    let path = std::env::temp_dir().join(format!(
-        "se-adoption-settings-{}-{}",
-        std::process::id(),
-        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
-    ));
-    fs::create_dir(&path)?;
-    Ok(Scratch(path))
-}
 fn provider(root: &Path) -> Result<PathBuf, Box<dyn Error>> {
     // This fixture supports version discovery and the local MCP registration
     // commands used by setup; it does not simulate a provider session.
@@ -227,8 +211,9 @@ fn public_adoption_preserves_settings_bytes_and_later_user_edits() -> Check {
     // which a private HOME does not isolate. Overlapping suites would read
     // another process's claim as this test's own verdict.
     let _account = installation_claim_guard::acquire()?;
-    let root = scratch()?;
-    let provider = provider(&root.0)?;
+    se_proc::initialize_file_creation_owner()?;
+    let root = directory::private_directory()?;
+    let provider = provider(&root)?;
     let binary = std::env::var_os("SE_ADOPTION_REVIEW_BINARY")
         .map(PathBuf::from)
         .or_else(|| option_env!("CARGO_BIN_EXE_se").map(PathBuf::from))
@@ -244,7 +229,7 @@ fn public_adoption_preserves_settings_bytes_and_later_user_edits() -> Check {
         "{\"model\":\"synthetic-model\",\"env\":{\"SYNTHETIC\":\"before\"}}\n",
     ];
     for (index, before) in cases.iter().enumerate() {
-        let fixture = Fixture::new(root.0.join(index.to_string()), &binary, &provider)?;
+        let fixture = Fixture::new(root.join(index.to_string()), &binary, &provider)?;
         fixture.roundtrip(before, index == 0, index == cases.len() - 1)?;
     }
     Ok(())

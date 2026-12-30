@@ -95,19 +95,8 @@ pub(crate) fn resolve_project_selector(
     let (reader, mut admission) = owner_registry(home)?;
     let mut snap = open_snapshot(&reader, &admission)?;
     let dummy = se_core::ops::AnyOp::ProjectStatus(Default::default());
-    let res = gather_candidates(&mut snap, Some(selector), home, None, &dummy).and_then(
-        |(candidates, choices, active_count)| {
-            select_scope(
-                candidates,
-                choices,
-                active_count,
-                false,
-                Some(selector),
-                &dummy,
-                &mut admission,
-            )
-        },
-    );
+    let res = gather_candidates(&mut snap, Some(selector), home, &dummy)
+        .and_then(|found| select_scope(found, false, Some(selector), &dummy, &mut admission));
     super::execute::finish_read(res, snap.close().map_err(|e| store_error(&e)))?;
     match admission.scope {
         Scope::Project(id) => Ok(id),
@@ -125,26 +114,15 @@ pub(crate) fn cwd_project<S: Snapshot>(
     cwd: &std::path::Path,
 ) -> Result<Option<ProjectId>> {
     let op = se_core::ops::AnyOp::ProjectStatus(Default::default());
-    let (candidates, choices, active_count) =
-        gather_candidates(snapshot, None, cwd, Some(cwd), &op)?;
+    let found = gather_candidates(snapshot, None, cwd, &op)?;
     let mut selected = admission.clone();
-    Ok(
-        match select_scope(
-            candidates,
-            choices,
-            active_count,
-            false,
-            None,
-            &op,
-            &mut selected,
-        ) {
-            Ok(()) => match selected.scope {
-                Scope::Project(project) => Some(project),
-                Scope::Registry => None,
-            },
-            Err(_) => None,
+    match select_scope(found, false, None, &op, &mut selected) {
+        Ok(()) => match selected.scope {
+            Scope::Project(project) => Ok(Some(project)),
+            Scope::Registry => Ok(None),
         },
-    )
+        Err(_) => Ok(None),
+    }
 }
 
 /// One read of `home`'s `project` as its protected Owner, for a host-less MCP
@@ -224,22 +202,8 @@ pub fn apply<S: Snapshot>(
     if retained_exact_id(snapshot, admission, op, requested)? {
         return Ok(());
     }
-    let ancestry_cwd = requested
-        .is_none()
-        .then(|| std::fs::canonicalize(&cx.cwd))
-        .transpose()
-        .map_err(|e| scope::unreadable("current directory", &e.to_string()))?;
-    let (candidates, choices, active_count) =
-        gather_candidates(snapshot, requested, &cx.cwd, ancestry_cwd.as_deref(), op)?;
-    select_scope(
-        candidates,
-        choices,
-        active_count,
-        true,
-        requested,
-        op,
-        admission,
-    )
+    let found = gather_candidates(snapshot, requested, &cx.cwd, op)?;
+    select_scope(found, true, requested, op, admission)
 }
 fn bound_project_check<S: Snapshot>(
     snapshot: &mut S,
@@ -301,14 +265,24 @@ fn retained_exact_id<S: Snapshot>(
         }
     }
 }
-type Candidate = (usize, ProjectId);
+struct Candidates {
+    matches: Vec<(usize, ProjectId)>,
+    choices: Vec<ProjectChoice>,
+    active_count: usize,
+}
+
 fn gather_candidates<S: Snapshot>(
     snapshot: &mut S,
     requested: Option<&str>,
     raw_cwd: &std::path::Path,
-    ancestry_cwd: Option<&std::path::Path>,
     op: &se_core::ops::AnyOp,
-) -> Result<(Vec<Candidate>, Vec<ProjectChoice>, usize)> {
+) -> Result<Candidates> {
+    let ancestry_cwd = requested
+        .is_none()
+        .then(|| std::fs::canonicalize(raw_cwd))
+        .transpose()
+        .map_err(|e| scope::unreadable("current directory", &e.to_string()))?;
+    let ancestry_cwd = ancestry_cwd.as_deref();
     let mut candidates = Vec::new();
     let mut choices = Vec::new();
     // Only a question about code follows a Git worktree to its project.
@@ -356,7 +330,11 @@ fn gather_candidates<S: Snapshot>(
             });
         }
     }
-    Ok((candidates, choices, active_count))
+    Ok(Candidates {
+        matches: candidates,
+        choices,
+        active_count,
+    })
 }
 fn candidate_depth(
     requested: Option<&str>,
@@ -393,14 +371,17 @@ fn candidate_depth(
     Ok(nearest)
 }
 fn select_scope(
-    mut candidates: Vec<Candidate>,
-    choices: Vec<ProjectChoice>,
-    active_count: usize,
+    found: Candidates,
     allow_single_fallback: bool,
     requested: Option<&str>,
     op: &se_core::ops::AnyOp,
     admission: &mut Admission,
 ) -> Result<()> {
+    let Candidates {
+        matches: mut candidates,
+        choices,
+        active_count,
+    } = found;
     let nearest = candidates.iter().map(|(depth, _)| *depth).max();
     candidates.retain(|(depth, _)| Some(*depth) == nearest);
     match candidates.as_slice() {

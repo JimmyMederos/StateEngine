@@ -211,19 +211,36 @@ impl Home {
 
     /// Publish one completed turn of `session`, the way a harness reports one.
     pub(crate) fn publish(&self, agent: &Value, turn: &str, fields: Value) -> Check {
+        let request = Self::turn_request(agent, turn, fields)?.to_string();
+        self.json(&["session", "publish-turn", &request, "--key", turn])?;
+        Ok(())
+    }
+
+    /// Send a turn too large for a Windows command line through the real host.
+    pub(crate) fn publish_hosted(&self, agent: &Value, turn: &str, fields: Value) -> Check {
+        let mut request = Self::turn_request(agent, turn, fields)?;
+        request["idempotency_key"] = json!(turn);
+        ipc_owner_op(
+            &self.home,
+            Some(&self.project),
+            "session.publish_turn",
+            request,
+            Some(turn),
+        )?;
+        Ok(())
+    }
+
+    fn turn_request(agent: &Value, turn: &str, fields: Value) -> Fallible<Value> {
         let mut request = json!({
             "target_agent_id": agent["id"], "session_id": agent["session"]["session_id"],
             "conversation_id": "conversation", "harness": "fixture",
             "model": { "provider": "fixture", "model": "fixture-1" },
             "vendor_turn_id": turn, "role": "assistant",
         });
-        let request = request.as_object_mut().ok_or("request")?;
         for (name, value) in fields.as_object().ok_or("fields")? {
-            request.insert(name.clone(), value.clone());
+            request[name] = value.clone();
         }
-        let request = Value::Object(request.clone()).to_string();
-        self.json(&["session", "publish-turn", &request, "--key", turn])?;
-        Ok(())
+        Ok(request)
     }
 }
 

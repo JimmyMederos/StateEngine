@@ -9,31 +9,21 @@ mod provider_home;
 
 use executable::ExecutableCommand;
 use se_types::{Code, ErrorCommitted};
+#[cfg(windows)]
+use std::time::{SystemTime, UNIX_EPOCH};
 use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 type Check = Result<(), Box<dyn std::error::Error>>;
 
-fn fresh_case_root(
-    label: &str,
-) -> Result<(PathBuf, cleanup_directory::PrivateDirectory), Box<dyn std::error::Error>> {
-    let root = std::env::temp_dir().join(format!(
-        "se-test-pre-open-{label}-{}-{}",
-        std::process::id(),
-        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
-    ));
-    fs::create_dir(&root)?;
-    let owner = cleanup_directory::PrivateDirectory::for_case(root.clone());
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
-    }
-    Ok((root, owner))
+fn fresh_case_root()
+-> Result<(PathBuf, cleanup_directory::PrivateDirectory), Box<dyn std::error::Error>> {
+    se_proc::initialize_file_creation_owner()?;
+    let owner = cleanup_directory::private_case_directory()?;
+    Ok((owner.to_path_buf(), owner))
 }
 
 fn make_unprotected_dir(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
@@ -124,10 +114,7 @@ fn init_test_home(home: &Path, repo: &Path, no_config_write: bool) -> Check {
 /// user to initialize it.
 #[test]
 fn unprotected_empty_home_refuses_pre_open_commands_with_committed_no() -> Check {
-    #[cfg(windows)]
-    se_proc::initialize_file_creation_owner()?;
-
-    let (root, owner) = fresh_case_root("empty")?;
+    let (root, owner) = fresh_case_root()?;
     let home = root.join("empty-unprotected");
     make_unprotected_dir(&home)?;
     #[cfg(unix)]
@@ -222,10 +209,7 @@ fn unprotected_empty_home_refuses_pre_open_commands_with_committed_no() -> Check
 /// ownership/protection recovery advice instead of treating it as empty.
 #[test]
 fn unprotected_nonempty_home_keeps_custody_recovery_and_committed_no() -> Check {
-    #[cfg(windows)]
-    se_proc::initialize_file_creation_owner()?;
-
-    let (root, owner) = fresh_case_root("nonempty")?;
+    let (root, owner) = fresh_case_root()?;
     let home = root.join("nonempty-unprotected");
     fs::create_dir(&home)?;
     let sentinel = home.join("existing-state");
@@ -277,7 +261,7 @@ fn unprotected_nonempty_home_keeps_custody_recovery_and_committed_no() -> Check 
 /// report `committed: "no"` before any store or config mutation begins.
 #[test]
 fn bootstrap_and_config_failures_refuse_with_committed_no() -> Check {
-    let (root, owner) = fresh_case_root("bootstrap")?;
+    let (root, owner) = fresh_case_root()?;
     let file_home = root.join("not-a-dir");
     fs::write(&file_home, b"regular file")?;
     let mut cmd = se_command(&file_home);
@@ -313,7 +297,7 @@ fn pre_send_ipc_connect_refusal_reports_committed_no() -> Check {
         time::Duration,
     };
 
-    let (root, owner_dir) = fresh_case_root("ipc")?;
+    let (root, owner_dir) = fresh_case_root()?;
     let missing_address = {
         #[cfg(unix)]
         {
@@ -398,7 +382,7 @@ fn pre_send_ipc_connect_refusal_reports_committed_no() -> Check {
 /// `committed: "unknown"` (never overwritten to `"no"`).
 #[test]
 fn replay_continuation_and_unreadable_receipt_preserve_honest_committed() -> Check {
-    let (root, owner) = fresh_case_root("replay")?;
+    let (root, owner) = fresh_case_root()?;
     let home = root.join("home");
     let repo = root.join("repo");
     init_test_home(&home, &repo, true)?;
@@ -479,7 +463,7 @@ fn replay_continuation_and_unreadable_receipt_preserve_honest_committed() -> Che
 /// published by catalog harness preparation does not falsely claim `committed: "no"`.
 #[test]
 fn post_config_publish_direct_failure_does_not_claim_committed_no() -> Check {
-    let (root, owner) = fresh_case_root("config-pub")?;
+    let (root, owner) = fresh_case_root()?;
     let home = root.join("home");
     let repo = root.join("repo");
     init_test_home(&home, &repo, true)?;
@@ -600,23 +584,6 @@ fn serve_one_live_config_call(
     Ok(())
 }
 
-#[cfg(unix)]
-fn fresh_short_socket_root(
-    label: &str,
-) -> Result<(PathBuf, cleanup_directory::PrivateDirectory), Box<dyn std::error::Error>> {
-    use std::os::unix::fs::PermissionsExt;
-    #[cfg(target_os = "macos")]
-    let base = PathBuf::from("/private/tmp");
-    #[cfg(not(target_os = "macos"))]
-    let base = PathBuf::from("/tmp");
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() & 0xffff_ffff;
-    let root = base.join(format!("se-{label}-{}-{nanos:x}", std::process::id()));
-    fs::create_dir(&root)?;
-    let owner = cleanup_directory::PrivateDirectory::for_case(root.clone());
-    fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
-    Ok((root, owner))
-}
-
 /// Protects: live config reads (`se config get delegation.*` / `se config list`)
 /// do NOT wrap `ipc::forward` in `ErrorCommitted::No`, so post-send dropped
 /// replies stay `committed: "unknown"` and authoritative host errors preserve
@@ -630,7 +597,7 @@ fn live_config_read_preserves_unknown_on_post_send_drop_and_host_error() -> Chec
     };
     use std::{num::NonZeroU32, os::unix::fs::PermissionsExt};
 
-    let (root, owner) = fresh_short_socket_root("lc")?;
+    let (root, owner) = fresh_case_root()?;
     let home = root.join("home");
     let repo = root.join("repo");
     init_test_home(&home, &repo, true)?;
