@@ -67,34 +67,45 @@ fn unix_open_refuses_a_symlinked_final_name_behind_a_trusted_ancestor() -> Resul
     Ok(())
 }
 
-/// Every place under `folder` that can compile a cached statement.
-fn cached_call_sites(folder: &std::path::Path) -> std::io::Result<usize> {
-    let mut sites = 0;
+/// How often the sources under `folder` contain any of `calls`.
+fn occurrences(folder: &std::path::Path, calls: &[&str]) -> std::io::Result<usize> {
+    let mut found = 0;
     for entry in std::fs::read_dir(folder)? {
         let path = entry?.path();
         if path.is_dir() {
-            sites += cached_call_sites(&path)?;
+            found += occurrences(&path, calls)?;
         } else if path.extension().is_some_and(|kind| kind == "rs") && !path.ends_with("tests.rs") {
             let source = std::fs::read_to_string(&path)?;
-            let calls = [".prepare_cached(", ".cached_row(", ".head(", ".head_with("];
-            sites += calls
-                .map(|call| source.matches(call).count())
+            found += calls
                 .iter()
+                .map(|call| source.matches(call).count())
                 .sum::<usize>();
         }
     }
-    Ok(sites)
+    Ok(found)
 }
 
-/// Protects: a listing that used every cached statement of this crate would
-/// still find each one compiled when it comes to the next agent.
+/// Protects: one `se status` finds each statement still compiled when it comes
+/// to the next agent. Its statements are bounded by this crate's cached call
+/// sites. This says nothing of a connection that serves every kind of mail
+/// listing: those filters combine into more statements, one listing at a time.
 #[test]
-fn the_statement_cache_holds_every_cached_call_site() -> Result<(), Box<dyn Error>> {
+fn the_statement_cache_holds_what_one_status_can_reach() -> Result<(), Box<dyn Error>> {
     let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    // Two sites build their text. A listing asks for mail by recipient, by
-    // sender, by both or by neither; a project head has one of two filters.
-    let shapes = cached_call_sites(&source)? + 3 + 1;
-    assert!(shapes > 4 && shapes <= super::CACHED_STATEMENTS, "{shapes}");
+    let calls = [".prepare_cached(", ".cached_row(", ".head(", ".head_with("];
+    let sites = occurrences(&source, &calls)?;
+    // Three sites do not name a fixed statement. One only passes on the text of
+    // the counted callers. Status gives each of the others two texts: the newest
+    // mail of a sender, to anyone or to one recipient; and a project's head, in
+    // its own scope or in the registry. A new such site must be counted here.
+    let built = [
+        ".prepare_cached(sql",
+        ".prepare_cached(&",
+        ".head(\"projects\", &",
+    ];
+    assert_eq!(occurrences(&source, &built)?, 3);
+    let shapes = sites + 2;
+    assert!(sites > 0 && shapes <= super::CACHED_STATEMENTS, "{shapes}");
     let root = TempRoot::new()?;
     let path = root.join("db.sqlite");
     rusqlite::Connection::open(&path)?.execute_batch("CREATE TABLE probe (x INTEGER)")?;

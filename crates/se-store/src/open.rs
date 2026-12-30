@@ -8,6 +8,8 @@ use se_types::{Page, Read};
 use std::{num::NonZeroU32, path::PathBuf, sync::Arc, time::Duration};
 use untouched::ReadMode;
 pub use untouched::{IdleHome, MigrationPolicy, SchemaFit, StoreSchema, UntouchedStore};
+/// The database, its log and its log index, each by identity or absent.
+pub(crate) type StoreFiles = [Option<se_proc::NativeFileIdentity>; 3];
 pub struct SqliteFactory;
 #[derive(Clone)]
 pub struct SqliteReader {
@@ -115,23 +117,32 @@ impl SqliteReader {
             ReadMode::Ordinary | ReadMode::Stopped | ReadMode::Idle { .. } => &self.path,
         }
     }
-    /// Whether an idle connection may serve another snapshot: only while an
-    /// ordinary open would reach the same files. An immutable one never notices
-    /// a log, so it serves only while no sidecar exists.
-    pub(crate) fn reusable(&self, db: &Connection) -> bool {
-        use se_proc::NativeFileIdentity;
+    /// The files an ordinary open would read now; `None` when one of them is
+    /// anything but absent or a readable regular file.
+    pub(crate) fn observe_files(&self) -> Option<StoreFiles> {
+        let mut files = StoreFiles::default();
+        let names = ["state.db", "state.db-wal", "state.db-shm"];
+        for (file, name) in files.iter_mut().zip(names) {
+            let path = self.path.with_file_name(name);
+            *file = match se_proc::NativeFileIdentity::observe_readable(&path) {
+                Ok(found) => Some(found),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(_) => return None,
+            };
+        }
+        Some(files)
+    }
+    /// Whether an idle connection that read `files` may serve another snapshot:
+    /// only while an ordinary open would read the same ones. An immutable one
+    /// never notices a log, so it serves only while no sidecar exists.
+    pub(crate) fn reusable(&self, db: &Connection, files: &StoreFiles) -> bool {
         let sees_changes = match &self.mode {
             ReadMode::Ordinary | ReadMode::Idle { .. } | ReadMode::Copied(_) => true,
             ReadMode::Stopped => self.mode.immutable(&self.path),
         };
-        // An open handle outlives a permission that a new open would need.
-        let readable = NativeFileIdentity::observe_readable(&self.path)
-            .is_ok_and(|named| self.identity == Some(named))
-            && ["state.db-wal", "state.db-shm"].iter().all(|name| {
-                NativeFileIdentity::observe_readable(&self.path.with_file_name(name))
-                    .map_or_else(|e| e.kind() == std::io::ErrorKind::NotFound, |_| true)
-            });
-        sees_changes && readable && self.validate_connection(db, true).is_ok()
+        sees_changes
+            && self.observe_files().as_ref() == Some(files)
+            && self.validate_connection(db, true).is_ok()
     }
     pub(crate) fn bind_identity(&mut self) -> StoreResult<()> {
         self.identity = Some(

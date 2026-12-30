@@ -332,14 +332,8 @@ pub(super) fn dispatch(
             request: request.clone(),
             stopped_lock_held,
         },
-    );
-    #[cfg(any(windows, target_os = "macos"))]
-    let early = early_status(&pending, op, defer_git_for_watch && result.is_ok());
-    let result = result.and_then(|mut output| {
-        #[cfg(any(windows, target_os = "macos"))]
-        complete_deferred_status(cx, files, &mut output, &early, defer_git_for_watch);
-        #[cfg(not(any(windows, target_os = "macos")))]
-        let _ = &mut output;
+    )
+    .and_then(|output| {
         super::session_observation::prepare(
             output,
             &mut snapshot,
@@ -361,6 +355,10 @@ pub(super) fn dispatch(
         ask_daemon,
         execute::finish_read(output, reads.close().map_err(|e| store_error(&e))),
     )?;
+    #[cfg(any(windows, target_os = "macos"))]
+    let early = early_status(&pending, op, defer_git_for_watch);
+    #[cfg(any(windows, target_os = "macos"))]
+    complete_deferred_status(cx, files, &mut output, &early, defer_git_for_watch);
     // None means nothing was asked, so there is nothing to merge and no
     // invented error: a read that never needs the host behaves exactly as it
     // did before this overlap existed.

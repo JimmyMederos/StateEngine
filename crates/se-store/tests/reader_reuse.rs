@@ -260,67 +260,154 @@ fn a_kept_connection_holds_no_old_snapshot() -> Check {
     Ok(reads.close()?)
 }
 
-/// Make `change` to a store whose reader kept a connection for this alone, and
-/// require the refusal an ordinary open gives, never a read past the change.
+/// What a new snapshot answers: the newest event, or the refusal.
 #[cfg(unix)]
-fn assert_refused_like_an_ordinary_open(change: impl FnOnce(&std::path::Path) -> Check) -> Check {
-    let f = Fixture::new()?;
-    // As in a command, no other connection of this process is open: SQLite would
-    // lend a new open the handles it retains beside another connection's locks.
-    f.direct()?.0.close()?;
-    let reader = present(SqliteFactory::open_reader(&f.options)?)?;
-    let mut snapshot = reader.snapshot(f.scoped(Visibility::Owner))?;
-    let reads = reader.reuse_after(&mut snapshot);
+type Answer = Result<Option<StorePosition>, (StoreErrorCode, String)>;
+
+/// Answer once from `opened`, which must hold no file that lost its name.
+#[cfg(unix)]
+fn answer(
+    f: &Fixture,
+    opened: StoreResult<SqliteSnapshot>,
+) -> Result<Answer, Box<dyn std::error::Error>> {
+    let snapshot = match opened {
+        Ok(snapshot) => snapshot,
+        Err(error) => return Ok(Err((error.code, error.cause.clone()))),
+    };
+    #[cfg(target_os = "linux")]
+    for entry in std::fs::read_dir("/proc/self/fd")? {
+        let Ok(file) = std::fs::read_link(entry?.path()) else {
+            continue; // The listing's own handle is closed by now.
+        };
+        let lost = file.starts_with(&f.home) && file.to_string_lossy().ends_with(" (deleted)");
+        assert!(!lost, "still reading {}", file.display());
+    }
+    let head = snapshot.info().head;
     snapshot.close()?;
-    change(&f.options.state_directory.join("state.db"))?;
-    let kept = reads.snapshot(f.scoped(Visibility::Owner)).err();
-    let cold = reader.snapshot(f.scoped(Visibility::Owner)).err();
-    let cold = cold.ok_or("the ordinary open was not refused")?;
-    let kept = kept.ok_or("the kept connection read past the change")?;
-    assert_eq!((kept.code, &kept.cause), (cold.code, &cold.cause));
-    Ok(reads.close()?)
+    Ok(Ok(head))
 }
 
+/// Make `change` to each file of a store, every time after a connection kept
+/// for that alone. The next snapshot must answer as an ordinary open does, and
+/// not through the kept connection. Returns the answers, in file order.
 #[cfg(unix)]
-#[test]
-fn a_deleted_store_is_refused_like_an_ordinary_open() -> Check {
-    assert_refused_like_an_ordinary_open(|database| Ok(std::fs::remove_file(database)?))
+fn answers_after(
+    change: fn(&std::path::Path) -> std::io::Result<()>,
+) -> Result<[Answer; 3], Box<dyn std::error::Error>> {
+    let answer_for = |name: &str| -> Result<Answer, Box<dyn std::error::Error>> {
+        let f = Fixture::new()?;
+        // As in a command, no other connection of this process is open: SQLite
+        // would lend an open the handles it retains beside another one's locks.
+        f.direct()?.0.close()?;
+        let reader = present(SqliteFactory::open_reader(&f.options)?)?;
+        let mut snapshot = reader.snapshot(f.scoped(Visibility::Owner))?;
+        let reads = reader.reuse_after(&mut snapshot);
+        snapshot.close()?;
+        let file = f.options.state_directory.join(name);
+        assert!(std::fs::symlink_metadata(&file)?.is_file());
+        change(&file)?;
+        let kept = answer(&f, reads.snapshot(f.scoped(Visibility::Owner)))?;
+        reads.close()?;
+        let ordinary = answer(&f, reader.snapshot(f.scoped(Visibility::Owner)))?;
+        assert_eq!(kept, ordinary, "{name}");
+        Ok(kept)
+    };
+    Ok([
+        answer_for("state.db")?,
+        answer_for("state.db-wal")?,
+        answer_for("state.db-shm")?,
+    ])
 }
 
+/// Protects: a deleted store, log or log index is never read any further.
 #[cfg(unix)]
 #[test]
-fn a_replaced_store_is_refused_like_an_ordinary_open() -> Check {
-    assert_refused_like_an_ordinary_open(|database| {
-        let copy = database.with_file_name("copy.db");
-        std::fs::copy(database, &copy)?;
-        Ok(std::fs::rename(copy, database)?)
-    })
+fn a_deleted_file_ends_reuse() -> Check {
+    let [database, _, _] = answers_after(|file| std::fs::remove_file(file))?;
+    assert!(database.is_err(), "{database:?}");
+    Ok(())
+}
+
+/// Protects: a readable file under the same name is still another file.
+#[cfg(unix)]
+#[test]
+fn a_replaced_file_ends_reuse() -> Check {
+    let [database, _, _] = answers_after(|file| {
+        let copy = file.with_file_name("copy");
+        std::fs::copy(file, &copy)?;
+        std::fs::rename(copy, file)
+    })?;
+    assert!(database.is_err(), "{database:?}");
+    Ok(())
+}
+
+/// Protects: a link to nothing is not an absent file.
+#[cfg(unix)]
+#[test]
+fn a_dangling_link_ends_reuse() -> Check {
+    let [database, _, _] = answers_after(|file| {
+        std::fs::remove_file(file)?;
+        std::os::unix::fs::symlink("nowhere", file)
+    })?;
+    assert!(database.is_err(), "{database:?}");
+    Ok(())
 }
 
 /// Protects: an open handle outlives the permission to open the file again.
 #[cfg(unix)]
 #[test]
-fn an_unreadable_store_is_refused_like_an_ordinary_open() -> Check {
-    use std::os::unix::fs::PermissionsExt;
-    let probe = Fixture::new()?;
-    let probe = probe.options.state_directory.join("probe");
+fn an_unreadable_file_ends_reuse() -> Check {
+    fn forbid(file: &std::path::Path) -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o000))
+    }
+    let f = Fixture::new()?;
+    let probe = f.home.join("probe");
     std::fs::write(&probe, "")?;
-    std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o000))?;
+    forbid(&probe)?;
     if std::fs::File::open(&probe).is_ok() {
         // A privileged user reads any mode, through either connection.
         return Ok(());
     }
-    for name in ["state.db", "state.db-wal"] {
-        assert_refused_like_an_ordinary_open(|database| {
-            let file = database.with_file_name(name);
-            Ok(std::fs::set_permissions(
-                file,
-                std::fs::Permissions::from_mode(0o000),
-            )?)
-        })
-        .map_err(|error| format!("{name}: {error}"))?;
-    }
+    let answers = answers_after(forbid)?;
+    assert!(answers.iter().all(Result::is_err), "{answers:?}");
     Ok(())
+}
+
+/// Protects: a connection opened as immutable, which never looks for a log, is
+/// not kept once a writer has started one.
+#[test]
+fn a_new_log_ends_reuse_of_an_immutable_connection() -> Check {
+    let f = Fixture::new()?;
+    let (store, lease) = f.direct()?;
+    store.close()?;
+    let database = f.options.state_directory.join("state.db");
+    let settled = rusqlite::Connection::open(&database)?;
+    settled.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+    settled.close().map_err(|(_, error)| error)?;
+    let state = &f.options.state_directory;
+    assert!(
+        SqliteFactory::sidecars_absent(state),
+        "the log was not settled"
+    );
+
+    let opened = SqliteFactory::open_immutable_reader_with_phase(&f.options)?;
+    let (reader, phase) = present(opened)?;
+    let mut snapshot = phase.into_snapshot(f.scoped(Visibility::Owner))?;
+    let reads = reader.reuse_after(&mut snapshot);
+    snapshot.close()?;
+    assert!(
+        SqliteFactory::sidecars_absent(state),
+        "the read was not immutable"
+    );
+
+    let mut store = present(SqliteFactory::open_direct(&f.options, &*lease)?)?;
+    store.append(f.working("later", Expected::Absent, "later")?, &*lease)?;
+    let mut next = reads.snapshot(f.scoped(Visibility::Owner))?;
+    assert_eq!(next.info().head, store.info()?.head);
+    present(next.working_state(f.a.clone())?)?;
+    next.close()?;
+    Ok(reads.close()?)
 }
 
 /// Protects: a reader never serves another reader's store, even when handed

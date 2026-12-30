@@ -13,8 +13,8 @@ pub const MIN_SCHEMA: u32 = 1;
 /// once it reaches this size, so the trim after a restart frees only
 /// the overshoot and the file stays clear of the 64 MiB backup and cutoff limit.
 pub const WAL_KEEP_BYTES: u64 = 48 * 1024 * 1024;
-/// Compiled statements a connection keeps; never rows. It exceeds every cached
-/// call site in this crate, so one listing never evicts its own statements.
+/// Compiled statements a connection keeps; never rows. One `se status` can reach
+/// fewer, so it never evicts a statement it needs again for the next agent.
 pub const CACHED_STATEMENTS: usize = 64;
 /// The writer owns explicit checkpoints. SQLite's implicit last-close
 /// checkpoint can otherwise unlink sidecars using a displaced pathname.

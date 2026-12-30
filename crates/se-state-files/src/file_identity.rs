@@ -32,6 +32,8 @@ impl NativeFileIdentity {
         #[cfg(unix)]
         {
             use std::{ffi::CString, os::unix::ffi::OsStrExt};
+            // The query follows links, so refuse one before asking.
+            let identity = Self::observe(path)?;
             let name = CString::new(path.as_os_str().as_bytes())?;
             // SAFETY: a live NUL-terminated path and a permission query that
             // opens nothing and writes nothing.
@@ -41,7 +43,10 @@ impl NativeFileIdentity {
             if refused != 0 {
                 return Err(io::Error::last_os_error());
             }
-            Self::observe(path)
+            if Self::observe(path)? != identity {
+                return Err(io::Error::other("the file changed while it was checked"));
+            }
+            Ok(identity)
         }
         #[cfg(windows)]
         Self::observe_with(path, windows_sys::Win32::Foundation::GENERIC_READ)
