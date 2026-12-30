@@ -1178,7 +1178,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "se"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "clap",
  "regex",
@@ -1208,7 +1208,7 @@ dependencies = [
 
 [[package]]
 name = "se-adoption"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "se-config",
  "se-core",
@@ -1229,7 +1229,7 @@ dependencies = [
 
 [[package]]
 name = "se-atlas"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "blake3",
  "grep-matcher",
@@ -1248,7 +1248,7 @@ dependencies = [
 
 [[package]]
 name = "se-atlas-host"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "blake3",
  "rusqlite",
@@ -1267,7 +1267,7 @@ dependencies = [
 
 [[package]]
 name = "se-cli-spec"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "clap",
  "se-config",
@@ -1280,7 +1280,7 @@ dependencies = [
 
 [[package]]
 name = "se-config"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "schemars",
  "se-types",
@@ -1290,7 +1290,7 @@ dependencies = [
 
 [[package]]
 name = "se-core"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "schemars",
  "se-config",
@@ -1304,7 +1304,7 @@ dependencies = [
 
 [[package]]
 name = "se-custody"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "se-types",
  "serde",
@@ -1313,7 +1313,7 @@ dependencies = [
 
 [[package]]
 name = "se-grapt-service"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "futures-util",
  "http",
@@ -1332,7 +1332,7 @@ dependencies = [
 
 [[package]]
 name = "se-harness"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "base64",
  "futures-util",
@@ -1367,7 +1367,7 @@ dependencies = [
 
 [[package]]
 name = "se-history-import"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "se-core",
  "se-harness",
@@ -1381,7 +1381,7 @@ dependencies = [
 
 [[package]]
 name = "se-host"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "base64",
  "futures-util",
@@ -1420,7 +1420,7 @@ dependencies = [
 
 [[package]]
 name = "se-local-socket"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "se-native-path",
  "se-proc",
@@ -1431,7 +1431,7 @@ dependencies = [
 
 [[package]]
 name = "se-mcp"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "se-atlas",
  "se-core",
@@ -1444,7 +1444,7 @@ dependencies = [
 
 [[package]]
 name = "se-native-ipc"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "libc",
  "se-native-path",
@@ -1458,7 +1458,7 @@ dependencies = [
 
 [[package]]
 name = "se-native-path"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "libc",
  "se-proc",
@@ -1468,7 +1468,7 @@ dependencies = [
 
 [[package]]
 name = "se-native-proc"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "libc",
  "rusqlite",
@@ -1488,7 +1488,7 @@ dependencies = [
 
 [[package]]
 name = "se-proc"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "libc",
  "se-custody",
@@ -1506,7 +1506,7 @@ dependencies = [
 
 [[package]]
 name = "se-remote"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "futures-util",
  "se-core",
@@ -1521,7 +1521,7 @@ dependencies = [
 
 [[package]]
 name = "se-remote-host"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "base64",
  "chacha20poly1305",
@@ -1543,7 +1543,7 @@ dependencies = [
 
 [[package]]
 name = "se-render"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "se-atlas",
  "se-config",
@@ -1557,7 +1557,7 @@ dependencies = [
 
 [[package]]
 name = "se-repository"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "git2",
  "se-native-path",
@@ -1568,7 +1568,7 @@ dependencies = [
 
 [[package]]
 name = "se-source-watch"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "libc",
  "se-native-path",
@@ -1578,7 +1578,7 @@ dependencies = [
 
 [[package]]
 name = "se-state-files"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "libc",
  "rusqlite",
@@ -1594,7 +1594,7 @@ dependencies = [
 
 [[package]]
 name = "se-store"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "rusqlite",
  "se-native-path",
@@ -1608,7 +1608,7 @@ dependencies = [
 
 [[package]]
 name = "se-types"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "base64",
  "proc-macro2",
@@ -1626,7 +1626,7 @@ dependencies = [
 
 [[package]]
 name = "se-windows-ipc-client"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "windows-sys",
  "zeroize",
