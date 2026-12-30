@@ -18,7 +18,7 @@ impl SqliteFactory {
         o: &StoreOptions,
         slots: crate::read_slots::ReadSlots,
     ) -> StoreResult<Read<SqliteReader>> {
-        Self::existing_finish(o, slots, true, |reader, db| {
+        Self::existing_finish(o, slots, true, |reader, db, _| {
             connection::info_at(&db, &reader.path)?;
             Ok(reader)
         })
@@ -48,9 +48,9 @@ impl SqliteFactory {
             o,
             crate::read_slots::ReadSlots::default(),
             false,
-            |r, db| {
+            |r, db, before| {
                 let slot = r.slots.acquire()?;
-                let phase = r.read_phase_on(slot, db)?;
+                let phase = r.read_phase_on(slot, db, before)?;
                 Ok((r, phase))
             },
         )
@@ -69,9 +69,9 @@ impl SqliteFactory {
             crate::read_slots::ReadSlots::default(),
             false,
             ReadMode::Stopped,
-            |r, db| {
+            |r, db, before| {
                 let slot = r.slots.acquire()?;
-                let phase = r.read_phase_on(slot, db)?;
+                let phase = r.read_phase_on(slot, db, before)?;
                 Ok((r, phase))
             },
         )
@@ -87,7 +87,7 @@ impl SqliteFactory {
             o,
             crate::read_slots::ReadSlots::new(capacity)?,
             true,
-            |reader, db| {
+            |reader, db, _| {
                 connection::info_at(&db, &reader.path)?;
                 let pool = reader.phase_pool_seeded(open_identity, db)?;
                 Ok((reader, pool))
@@ -170,7 +170,7 @@ impl SqliteFactory {
         o: &StoreOptions,
         slots: crate::read_slots::ReadSlots,
         check_path: bool,
-        finish: impl FnOnce(SqliteReader, Connection) -> StoreResult<T>,
+        finish: impl FnOnce(SqliteReader, Connection, Option<StoreFiles>) -> StoreResult<T>,
     ) -> StoreResult<Read<T>> {
         Self::existing_finish_mode(o, slots, check_path, ReadMode::Ordinary, finish)
     }
@@ -179,12 +179,13 @@ impl SqliteFactory {
         slots: crate::read_slots::ReadSlots,
         check_path: bool,
         mode: ReadMode,
-        finish: impl FnOnce(SqliteReader, Connection) -> StoreResult<T>,
+        finish: impl FnOnce(SqliteReader, Connection, Option<StoreFiles>) -> StoreResult<T>,
     ) -> StoreResult<Read<T>> {
         try_map_present(Self::existing_reader(o, slots)?, |mut r| {
             r.mode = mode;
+            let before = r.observe_files();
             let db = r.connect_bound(check_path)?;
-            finish(r, db).map(|value| Read::Present { value })
+            finish(r, db, before).map(|value| Read::Present { value })
         })
     }
     pub(super) fn existing_protected(

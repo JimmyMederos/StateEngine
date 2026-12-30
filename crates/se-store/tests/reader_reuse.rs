@@ -4,15 +4,35 @@ use se_store::*;
 mod fixture;
 use fixture::*;
 
+/// Every file this process holds open, as the kernel lists it.
+#[cfg(target_os = "linux")]
+fn open_files() -> std::io::Result<Vec<std::path::PathBuf>> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir("/proc/self/fd")? {
+        match std::fs::read_link(entry?.path()) {
+            Ok(file) => files.push(file),
+            // Closed since the folder was listed, as the listing's own handle is.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(files)
+}
+/// Other systems have no such list, so only the answers are compared there.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn open_files() -> std::io::Result<Vec<std::path::PathBuf>> {
+    Ok(Vec::new())
+}
+
 /// How often this process holds the fixture's database open, as the kernel
 /// lists it. Each fixture has its own folder, so other tests add nothing; a
 /// writer in this process would, by delaying SQLite's own closes.
 #[cfg(target_os = "linux")]
 fn assert_open_handles(f: &Fixture, expected: usize) -> Check {
     let database = f.options.state_directory.join("state.db");
-    let open = std::fs::read_dir("/proc/self/fd")?
-        .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
-        .filter(|target| *target == database)
+    let open = open_files()?
+        .iter()
+        .filter(|file| **file == database)
         .count();
     assert_eq!(open, expected, "open handles on {}", database.display());
     Ok(())
@@ -274,11 +294,7 @@ fn answer(
         Ok(snapshot) => snapshot,
         Err(error) => return Ok(Err((error.code, error.cause.clone()))),
     };
-    #[cfg(target_os = "linux")]
-    for entry in std::fs::read_dir("/proc/self/fd")? {
-        let Ok(file) = std::fs::read_link(entry?.path()) else {
-            continue; // The listing's own handle is closed by now.
-        };
+    for file in open_files()? {
         let lost = file.starts_with(&f.home) && file.to_string_lossy().ends_with(" (deleted)");
         assert!(!lost, "still reading {}", file.display());
     }
@@ -287,30 +303,57 @@ fn answer(
     Ok(Ok(head))
 }
 
-/// Make `change` to each file of a store, every time after a connection kept
-/// for that alone. The next snapshot must answer as an ordinary open does, and
-/// not through the kept connection. Returns the answers, in file order.
+/// When a file changes, for a connection that would be kept.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Moment {
+    /// Its first snapshot has opened the files; no one asked to keep it yet.
+    BeforeKeeping,
+    BeforeClosing,
+    Idle,
+}
+
+/// Make `change` to each file of a store at each moment, every time with a
+/// connection kept for that alone. The next snapshot must answer as an ordinary
+/// open does, and not through the kept connection. Returns the answers in file
+/// order, which must not depend on the moment.
 #[cfg(unix)]
 fn answers_after(
     change: fn(&std::path::Path) -> std::io::Result<()>,
 ) -> Result<[Answer; 3], Box<dyn std::error::Error>> {
-    let answer_for = |name: &str| -> Result<Answer, Box<dyn std::error::Error>> {
+    let answer_at = |name: &str, moment| -> Result<Answer, Box<dyn std::error::Error>> {
         let f = Fixture::new()?;
         // As in a command, no other connection of this process is open: SQLite
         // would lend an open the handles it retains beside another one's locks.
         f.direct()?.0.close()?;
         let reader = present(SqliteFactory::open_reader(&f.options)?)?;
-        let mut snapshot = reader.snapshot(f.scoped(Visibility::Owner))?;
-        let reads = reader.reuse_after(&mut snapshot);
-        snapshot.close()?;
+        // The first read starts a log, and a connection that did is not kept.
+        reader.snapshot(f.scoped(Visibility::Owner))?.close()?;
         let file = f.options.state_directory.join(name);
         assert!(std::fs::symlink_metadata(&file)?.is_file());
-        change(&file)?;
+        let change_at = |now| if now == moment { change(&file) } else { Ok(()) };
+        let mut snapshot = reader.snapshot(f.scoped(Visibility::Owner))?;
+        change_at(Moment::BeforeKeeping)?;
+        let reads = reader.reuse_after(&mut snapshot);
+        change_at(Moment::BeforeClosing)?;
+        snapshot.close()?;
+        if moment == Moment::Idle {
+            assert_open_handles(&f, 1)?;
+        }
+        change_at(Moment::Idle)?;
         let kept = answer(&f, reads.snapshot(f.scoped(Visibility::Owner)))?;
         reads.close()?;
         let ordinary = answer(&f, reader.snapshot(f.scoped(Visibility::Owner)))?;
-        assert_eq!(kept, ordinary, "{name}");
+        assert_eq!(kept, ordinary, "{name} {moment:?}");
         Ok(kept)
+    };
+    let answer_for = |name: &str| -> Result<Answer, Box<dyn std::error::Error>> {
+        let idle = answer_at(name, Moment::Idle)?;
+        for moment in [Moment::BeforeKeeping, Moment::BeforeClosing] {
+            let same = answer_at(name, moment)?.is_ok() == idle.is_ok();
+            assert!(same, "{name} {moment:?}");
+        }
+        Ok(idle)
     };
     Ok([
         answer_for("state.db")?,
@@ -374,15 +417,9 @@ fn an_unreadable_file_ends_reuse() -> Check {
     Ok(())
 }
 
-/// Protects: a connection opened as immutable, which never looks for a log, is
-/// not kept once a writer has started one.
-#[test]
-fn a_new_log_ends_reuse_of_an_immutable_connection() -> Check {
-    let f = Fixture::new()?;
-    let (store, lease) = f.direct()?;
-    store.close()?;
-    let database = f.options.state_directory.join("state.db");
-    let settled = rusqlite::Connection::open(&database)?;
+/// Leave the store without a log, as a completed stop does.
+fn settle(f: &Fixture) -> Check {
+    let settled = rusqlite::Connection::open(f.options.state_directory.join("state.db"))?;
     settled.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
     settled.close().map_err(|(_, error)| error)?;
     let state = &f.options.state_directory;
@@ -390,6 +427,38 @@ fn a_new_log_ends_reuse_of_an_immutable_connection() -> Check {
         SqliteFactory::sidecars_absent(state),
         "the log was not settled"
     );
+    Ok(())
+}
+
+/// Protects: a connection is kept only if the files were the same before and
+/// after it opened them. Here its own open starts the log; the next one finds
+/// that log already there.
+#[test]
+fn a_file_that_changes_during_the_open_prevents_reuse() -> Check {
+    let f = Fixture::new()?;
+    f.direct()?.0.close()?;
+    settle(&f)?;
+    let (reader, phase) = present(SqliteFactory::open_reader_with_phase(&f.options)?)?;
+    assert!(!SqliteFactory::sidecars_absent(&f.options.state_directory));
+    let mut snapshot = phase.into_snapshot(f.scoped(Visibility::Owner))?;
+    let reads = reader.reuse_after(&mut snapshot);
+    snapshot.close()?;
+    assert_open_handles(&f, 0)?;
+    reads.snapshot(f.scoped(Visibility::Owner))?.close()?;
+    assert_open_handles(&f, 1)?;
+    reads.close()?;
+    assert_open_handles(&f, 0)
+}
+
+/// Protects: a connection opened as immutable, which never looks for a log, is
+/// not kept once a writer has started one.
+#[test]
+fn a_new_log_ends_reuse_of_an_immutable_connection() -> Check {
+    let f = Fixture::new()?;
+    let (store, lease) = f.direct()?;
+    store.close()?;
+    settle(&f)?;
+    let state = &f.options.state_directory;
 
     let opened = SqliteFactory::open_immutable_reader_with_phase(&f.options)?;
     let (reader, phase) = present(opened)?;

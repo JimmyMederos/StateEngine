@@ -67,22 +67,68 @@ fn unix_open_refuses_a_symlinked_final_name_behind_a_trusted_ancestor() -> Resul
     Ok(())
 }
 
-/// How often the sources under `folder` contain any of `calls`.
-fn occurrences(folder: &std::path::Path, calls: &[&str]) -> std::io::Result<usize> {
-    let mut found = 0;
+/// The calls that can compile a cached statement, each with how many of its
+/// first arguments are SQL: a whole statement, or a table and a filter.
+const CACHED_CALLS: [(&str, usize); 4] = [
+    (".prepare_cached(", 1),
+    (".cached_row(", 1),
+    (".head(", 2),
+    (".head_with(", 2),
+];
+
+/// `source` from its first code on, past blanks and line comments.
+fn code(source: &str) -> &str {
+    let mut rest = source.trim_start();
+    while let Some(comment) = rest.strip_prefix("//") {
+        rest = comment
+            .split_once('\n')
+            .map_or("", |(_, next)| next.trim_start());
+    }
+    rest
+}
+
+/// What follows an argument that is one string literal and nothing more.
+fn after_literal(argument: &str) -> Option<&str> {
+    let text = argument.strip_prefix('"')?;
+    let mut escaped = false;
+    let end = text.find(|c| {
+        let ends = c == '"' && !escaped;
+        escaped = c == '\\' && !escaped;
+        ends
+    })?;
+    let rest = code(&text[end + 1..]);
+    rest.strip_prefix(',')
+        .or_else(|| rest.starts_with(')').then_some(rest))
+}
+
+/// How many cached calls the sources under `folder` make. `built` receives each
+/// one whose SQL is not a literal, from that argument to the end of its line.
+fn cached_sites(folder: &std::path::Path, built: &mut Vec<String>) -> std::io::Result<usize> {
+    let mut sites = 0;
     for entry in std::fs::read_dir(folder)? {
         let path = entry?.path();
         if path.is_dir() {
-            found += occurrences(&path, calls)?;
+            sites += cached_sites(&path, built)?;
         } else if path.extension().is_some_and(|kind| kind == "rs") && !path.ends_with("tests.rs") {
             let source = std::fs::read_to_string(&path)?;
-            found += calls
-                .iter()
-                .map(|call| source.matches(call).count())
-                .sum::<usize>();
+            let file = path.file_name().unwrap_or_default().to_string_lossy();
+            for (call, texts) in CACHED_CALLS {
+                for (at, _) in source.match_indices(call) {
+                    sites += 1;
+                    let mut rest = code(&source[at + call.len()..]);
+                    for _ in 0..texts {
+                        let Some(next) = after_literal(rest) else {
+                            let argument = rest.lines().next().unwrap_or_default();
+                            built.push(format!("{file} {call}{argument}"));
+                            break;
+                        };
+                        rest = code(next);
+                    }
+                }
+            }
         }
     }
-    Ok(found)
+    Ok(sites)
 }
 
 /// Protects: one `se status` finds each statement still compiled when it comes
@@ -92,20 +138,24 @@ fn occurrences(folder: &std::path::Path, calls: &[&str]) -> std::io::Result<usiz
 #[test]
 fn the_statement_cache_holds_what_one_status_can_reach() -> Result<(), Box<dyn Error>> {
     let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let calls = [".prepare_cached(", ".cached_row(", ".head(", ".head_with("];
-    let sites = occurrences(&source, &calls)?;
-    // Three sites do not name a fixed statement. One only passes on the text of
-    // the counted callers. Status gives each of the others two texts: the newest
-    // mail of a sender, to anyone or to one recipient; and a project's head, in
-    // its own scope or in the registry. A new such site must be counted here.
-    let built = [
-        ".prepare_cached(sql",
-        ".prepare_cached(&",
-        ".head(\"projects\", &",
+    let mut built = Vec::new();
+    let sites = cached_sites(&source, &mut built)?;
+    built.sort();
+    // Every other site names one fixed statement. The first three here only
+    // pass on the text of their callers, which are counted. Status gives two
+    // texts to each of the others: the newest mail of a sender, to anyone or to
+    // one recipient; and a project's head, in its own scope or in the registry.
+    // Add a new site here only with the number of texts status can give it.
+    let known = [
+        "access.rs .cached_row(&format!(",
+        "access.rs .head_with(table, filter, keys, original, &|seq| {",
+        "access.rs .prepare_cached(sql)",
+        "message.rs .prepare_cached(&statement)",
+        "project.rs .head(&filter, &[&p], Some(\"first_seq\"))",
     ];
-    assert_eq!(occurrences(&source, &built)?, 3);
+    assert_eq!(built, known);
     let shapes = sites + 2;
-    assert!(sites > 0 && shapes <= super::CACHED_STATEMENTS, "{shapes}");
+    assert!(shapes <= super::CACHED_STATEMENTS, "{shapes}");
     let root = TempRoot::new()?;
     let path = root.join("db.sqlite");
     rusqlite::Connection::open(&path)?.execute_batch("CREATE TABLE probe (x INTEGER)")?;

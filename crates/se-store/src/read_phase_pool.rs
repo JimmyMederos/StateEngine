@@ -39,6 +39,8 @@ struct State {
 }
 /// Where an ended phase leaves its idle connection.
 pub(crate) enum Recycle {
+    /// Nowhere: it closes, unless a command keeps it. It reads these files.
+    Close(StoreFiles),
     Pool(ReadPhasePool),
     Command(IdleConnection, StoreFiles),
 }
@@ -125,7 +127,7 @@ impl ReadPhasePool {
         };
         // A moved or deleted database reports custody first, as a cold checkout does.
         let mut phase = reader
-            .read_phase_on(slot, db)
+            .read_phase_on(slot, db, None)
             .map_err(|error| identity.validate(&reader.path).err().unwrap_or(error))?;
         // Every checkout proves custody after SQLite established its snapshot.
         identity.validate(&reader.path)?;
@@ -166,9 +168,17 @@ impl ReadPhasePool {
     }
 }
 impl Recycle {
+    /// Leave a connection that would close in `idle` instead.
+    fn keep_in(self, idle: &IdleConnection) -> Self {
+        match self {
+            Self::Close(files) => Self::Command(Rc::clone(idle), files),
+            Self::Pool(_) | Self::Command(..) => self,
+        }
+    }
     /// The next checkout revalidates a retained connection after its snapshot.
     pub(crate) fn release(self, db: Connection, path: &Path) -> StoreResult<()> {
         let pool = match self {
+            Self::Close(_) => return crate::connection::close_read(db, path),
             Self::Pool(pool) => pool,
             Self::Command(idle, files) => {
                 return idle
@@ -207,9 +217,9 @@ impl SqliteReader {
     /// opened closes as it would have, and the next snapshot opens this store.
     pub fn reuse_after(&self, snapshot: &mut SqliteSnapshot) -> ReadReuse<'_> {
         let idle = IdleConnection::default();
-        if snapshot._slot.belongs_to(&self.slots) && snapshot.recycle.is_none() {
-            let files = self.observe_files();
-            snapshot.recycle = files.map(|files| Recycle::Command(Rc::clone(&idle), files));
+        if snapshot._slot.belongs_to(&self.slots) {
+            let recycle = snapshot.recycle.take();
+            snapshot.recycle = recycle.map(|recycle| recycle.keep_in(&idle));
         }
         ReadReuse { reader: self, idle }
     }
@@ -221,14 +231,15 @@ impl ReadReuse<'_> {
     pub fn snapshot(&self, scope: ReadScope) -> StoreResult<SqliteSnapshot> {
         let kept = self.idle.take();
         let kept = kept.filter(|(db, files)| self.reader.reusable(db, files));
-        let (mut phase, files) = match kept {
+        let mut phase = match kept {
             Some((db, files)) => {
                 let slot = self.reader.slots.acquire()?;
-                (self.reader.read_phase_on(slot, db)?, Some(files))
+                self.reader.read_phase_on(slot, db, Some(files))?
             }
-            None => (self.reader.read_phase()?, self.reader.observe_files()),
+            None => self.reader.read_phase()?,
         };
-        phase.recycle = files.map(|files| Recycle::Command(Rc::clone(&self.idle), files));
+        let recycle = phase.recycle.take();
+        phase.recycle = recycle.map(|recycle| recycle.keep_in(&self.idle));
         phase.into_snapshot(scope)
     }
 
