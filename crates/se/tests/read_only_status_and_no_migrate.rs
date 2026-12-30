@@ -690,6 +690,74 @@ fn every_status_reports_the_same_chief_and_agents() -> Check {
     Ok(())
 }
 
+/// Continues a paused process however the test ends.
+#[cfg(target_os = "linux")]
+struct Paused(String);
+#[cfg(target_os = "linux")]
+impl Paused {
+    fn signal(&self, signal: &str) -> Check {
+        let sent = Command::new("kill").args([signal, &self.0]).status()?;
+        assert!(sent.success(), "kill {signal} {}", self.0);
+        Ok(())
+    }
+}
+#[cfg(target_os = "linux")]
+impl Drop for Paused {
+    fn drop(&mut self) {
+        if let Err(error) = self.signal("-CONT") {
+            eprintln!("the paused host was not continued: {error}");
+        }
+    }
+}
+
+/// Protects: a status waiting for its host holds no handle on the store, so a
+/// host that stops or a restore that replaces the file meanwhile is not held up.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_status_waiting_for_its_host_has_closed_the_store() -> Check {
+    let fx = Fixture::stopped("wait")?;
+    fx.ok(&["chief", "init", "--json"])?;
+    fx.ok(&["up", "--json"])?;
+    let live = fx.ok(&["status", "--json"])?;
+    let host = Paused(live["runtime"]["process"]["pid"].to_string());
+    host.signal("-STOP")?;
+    let mut status = fx
+        .command(&["status", "--json"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()?;
+    let handles = PathBuf::from(format!("/proc/{}/fd", status.id()));
+    let holds_store = || -> Result<bool, Fault> {
+        let open =
+            fs::read_dir(&handles)?.filter_map(|entry| fs::read_link(entry.ok()?.path()).ok());
+        Ok(open
+            .into_iter()
+            .any(|file| file.starts_with(&fx.home) && file.to_string_lossy().contains("state.db")))
+    };
+    let give_up = Instant::now() + Duration::from_secs(20);
+    let (mut opened, mut closed_since) = (false, Instant::now());
+    while !opened || closed_since.elapsed() < Duration::from_secs(1) {
+        assert!(
+            status.try_wait()?.is_none(),
+            "status did not wait for its host"
+        );
+        assert!(
+            Instant::now() < give_up,
+            "status kept the store open while waiting"
+        );
+        if holds_store()? {
+            (opened, closed_since) = (true, Instant::now());
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    drop(host);
+    let answered = status.wait_with_output()?;
+    assert!(answered.status.success(), "{answered:?}");
+    let answered: Value = serde_json::from_slice(&answered.stdout)?;
+    assert_eq!(answered["runtime"]["state"], "running", "{answered}");
+    assert_eq!(answered["chief"], live["chief"], "{answered}");
+    Ok(())
+}
+
 #[test]
 fn no_migrate_refuses_an_older_store_before_changing_anything() -> Check {
     let fx = Fixture::stopped("older-up")?;

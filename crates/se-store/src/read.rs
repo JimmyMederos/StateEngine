@@ -76,7 +76,7 @@ pub struct SqliteSnapshot {
     info: StoreInfo,
     scope: ReadScope,
     path: std::path::PathBuf,
-    _slot: crate::read_slots::ReadSlot,
+    pub(crate) _slot: crate::read_slots::ReadSlot,
     _local: PhantomData<Rc<()>>,
 }
 impl SqliteSnapshot {

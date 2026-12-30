@@ -188,16 +188,20 @@ type IdleConnection = Rc<Cell<Option<Connection>>>;
 /// Only the connection and its compiled statements are kept. Closing a snapshot
 /// ends its transaction and returns its reader slot; the next one begins a new
 /// transaction and rereads the store header and the native file identity.
+/// The database stays open in between: close this before waiting on a process.
 pub struct ReadReuse<'a> {
     reader: &'a SqliteReader,
     idle: IdleConnection,
 }
 
 impl SqliteReader {
-    /// Keep the connection of `snapshot`, which this reader opened, once it closes.
+    /// Keep the connection of `snapshot` once it closes. One that another reader
+    /// opened closes as it would have, and the next snapshot opens this store.
     pub fn reuse_after(&self, snapshot: &mut SqliteSnapshot) -> ReadReuse<'_> {
         let idle = IdleConnection::default();
-        snapshot.recycle = Some(Recycle::Command(Rc::clone(&idle)));
+        if snapshot._slot.belongs_to(&self.slots) && snapshot.recycle.is_none() {
+            snapshot.recycle = Some(Recycle::Command(Rc::clone(&idle)));
+        }
         ReadReuse { reader: self, idle }
     }
 }

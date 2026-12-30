@@ -260,29 +260,98 @@ fn a_kept_connection_holds_no_old_snapshot() -> Check {
     Ok(reads.close()?)
 }
 
-/// Protects: a store replaced between snapshots is refused exactly as an
-/// ordinary open refuses it, never read through the kept connection.
+/// Make `change` to a store whose reader kept a connection for this alone, and
+/// require the refusal an ordinary open gives, never a read past the change.
 #[cfg(unix)]
-#[test]
-fn a_replaced_store_is_refused_like_an_ordinary_open() -> Check {
+fn assert_refused_like_an_ordinary_open(change: impl FnOnce(&std::path::Path) -> Check) -> Check {
     let f = Fixture::new()?;
-    let (store, _lease) = f.direct()?;
-    store.close()?;
+    // As in a command, no other connection of this process is open: SQLite would
+    // lend a new open the handles it retains beside another connection's locks.
+    f.direct()?.0.close()?;
     let reader = present(SqliteFactory::open_reader(&f.options)?)?;
     let mut snapshot = reader.snapshot(f.scoped(Visibility::Owner))?;
     let reads = reader.reuse_after(&mut snapshot);
     snapshot.close()?;
-    let database = f.options.state_directory.join("state.db");
-    let aside = f.options.state_directory.join("aside.db");
-    std::fs::rename(&database, &aside)?;
-    for replaced in [false, true] {
-        if replaced {
-            std::fs::copy(&aside, &database)?;
-        }
-        let kept = reads.snapshot(f.scoped(Visibility::Owner)).err();
-        let cold = reader.snapshot(f.scoped(Visibility::Owner)).err();
-        let (kept, cold) = (kept.ok_or("read a moved store")?, cold.ok_or("no refusal")?);
-        assert_eq!((kept.code, &kept.cause), (cold.code, &cold.cause));
-    }
+    change(&f.options.state_directory.join("state.db"))?;
+    let kept = reads.snapshot(f.scoped(Visibility::Owner)).err();
+    let cold = reader.snapshot(f.scoped(Visibility::Owner)).err();
+    let cold = cold.ok_or("the ordinary open was not refused")?;
+    let kept = kept.ok_or("the kept connection read past the change")?;
+    assert_eq!((kept.code, &kept.cause), (cold.code, &cold.cause));
     Ok(reads.close()?)
+}
+
+#[cfg(unix)]
+#[test]
+fn a_deleted_store_is_refused_like_an_ordinary_open() -> Check {
+    assert_refused_like_an_ordinary_open(|database| Ok(std::fs::remove_file(database)?))
+}
+
+#[cfg(unix)]
+#[test]
+fn a_replaced_store_is_refused_like_an_ordinary_open() -> Check {
+    assert_refused_like_an_ordinary_open(|database| {
+        let copy = database.with_file_name("copy.db");
+        std::fs::copy(database, &copy)?;
+        Ok(std::fs::rename(copy, database)?)
+    })
+}
+
+/// Protects: an open handle outlives the permission to open the file again.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_store_is_refused_like_an_ordinary_open() -> Check {
+    use std::os::unix::fs::PermissionsExt;
+    let probe = Fixture::new()?;
+    let probe = probe.options.state_directory.join("probe");
+    std::fs::write(&probe, "")?;
+    std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o000))?;
+    if std::fs::File::open(&probe).is_ok() {
+        // A privileged user reads any mode, through either connection.
+        return Ok(());
+    }
+    for name in ["state.db", "state.db-wal"] {
+        assert_refused_like_an_ordinary_open(|database| {
+            let file = database.with_file_name(name);
+            Ok(std::fs::set_permissions(
+                file,
+                std::fs::Permissions::from_mode(0o000),
+            )?)
+        })
+        .map_err(|error| format!("{name}: {error}"))?;
+    }
+    Ok(())
+}
+
+/// Protects: a reader never serves another reader's store, even when handed
+/// that reader's snapshot, and leaves its connection to close as usual.
+#[test]
+fn a_reader_keeps_only_its_own_connection() -> Check {
+    let (a, b) = (Fixture::new()?, Fixture::new()?);
+    for f in [&a, &b] {
+        f.direct()?.0.close()?;
+    }
+    let reader_a = present(SqliteFactory::open_reader(&a.options)?)?;
+    let reader_b = present(SqliteFactory::open_reader(&b.options)?)?;
+    let mut snapshot = reader_a.snapshot(a.scoped(Visibility::Owner))?;
+    let reads = reader_b.reuse_after(&mut snapshot);
+    assert_eq!(snapshot.info().id, a.store);
+    snapshot.close()?;
+    assert_open_handles(&a, 0)?;
+    for _ in 0..2 {
+        let mut snapshot = reads.snapshot(b.scoped(Visibility::Owner))?;
+        assert_eq!(snapshot.info().id, b.store);
+        present(snapshot.project(b.project.clone())?)?;
+        snapshot.close()?;
+    }
+    assert_open_handles(&b, 1)?;
+    reads.close()?;
+
+    // Two readers of one store are still two readers.
+    let other = present(SqliteFactory::open_reader(&b.options)?)?;
+    let mut snapshot = other.snapshot(b.scoped(Visibility::Owner))?;
+    let foreign = reader_b.reuse_after(&mut snapshot);
+    snapshot.close()?;
+    assert_open_handles(&b, 0)?;
+    Ok(foreign.close()?)
 }

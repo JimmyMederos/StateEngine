@@ -115,14 +115,23 @@ impl SqliteReader {
             ReadMode::Ordinary | ReadMode::Stopped | ReadMode::Idle { .. } => &self.path,
         }
     }
-    /// Whether an idle connection may serve another snapshot. An immutable one
-    /// never notices a log, so it serves only while no sidecar exists.
+    /// Whether an idle connection may serve another snapshot: only while an
+    /// ordinary open would reach the same files. An immutable one never notices
+    /// a log, so it serves only while no sidecar exists.
     pub(crate) fn reusable(&self, db: &Connection) -> bool {
+        use se_proc::NativeFileIdentity;
         let sees_changes = match &self.mode {
             ReadMode::Ordinary | ReadMode::Idle { .. } | ReadMode::Copied(_) => true,
             ReadMode::Stopped => self.mode.immutable(&self.path),
         };
-        sees_changes && self.validate_connection(db, true).is_ok()
+        // An open handle outlives a permission that a new open would need.
+        let readable = NativeFileIdentity::observe_readable(&self.path)
+            .is_ok_and(|named| self.identity == Some(named))
+            && ["state.db-wal", "state.db-shm"].iter().all(|name| {
+                NativeFileIdentity::observe_readable(&self.path.with_file_name(name))
+                    .map_or_else(|e| e.kind() == std::io::ErrorKind::NotFound, |_| true)
+            });
+        sees_changes && readable && self.validate_connection(db, true).is_ok()
     }
     pub(crate) fn bind_identity(&mut self) -> StoreResult<()> {
         self.identity = Some(

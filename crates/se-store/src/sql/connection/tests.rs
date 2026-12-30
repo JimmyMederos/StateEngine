@@ -66,3 +66,46 @@ fn unix_open_refuses_a_symlinked_final_name_behind_a_trusted_ancestor() -> Resul
     );
     Ok(())
 }
+
+/// Every place under `folder` that can compile a cached statement.
+fn cached_call_sites(folder: &std::path::Path) -> std::io::Result<usize> {
+    let mut sites = 0;
+    for entry in std::fs::read_dir(folder)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            sites += cached_call_sites(&path)?;
+        } else if path.extension().is_some_and(|kind| kind == "rs") && !path.ends_with("tests.rs") {
+            let source = std::fs::read_to_string(&path)?;
+            let calls = [".prepare_cached(", ".cached_row(", ".head(", ".head_with("];
+            sites += calls
+                .map(|call| source.matches(call).count())
+                .iter()
+                .sum::<usize>();
+        }
+    }
+    Ok(sites)
+}
+
+/// Protects: a listing that used every cached statement of this crate would
+/// still find each one compiled when it comes to the next agent.
+#[test]
+fn the_statement_cache_holds_every_cached_call_site() -> Result<(), Box<dyn Error>> {
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    // Two sites build their text. A listing asks for mail by recipient, by
+    // sender, by both or by neither; a project head has one of two filters.
+    let shapes = cached_call_sites(&source)? + 3 + 1;
+    assert!(shapes > 4 && shapes <= super::CACHED_STATEMENTS, "{shapes}");
+    let root = TempRoot::new()?;
+    let path = root.join("db.sqlite");
+    rusqlite::Connection::open(&path)?.execute_batch("CREATE TABLE probe (x INTEGER)")?;
+    let db = super::connect(&path, false, std::time::Duration::from_secs(1))?;
+    for earlier_runs in 0..2 {
+        for shape in 0..shapes {
+            let mut kept = db.prepare_cached(&format!("SELECT {shape}"))?;
+            let runs = kept.get_status(rusqlite::StatementStatus::Run);
+            assert_eq!(runs, earlier_runs, "statement {shape} of {shapes}");
+            kept.query_row([], |row| row.get::<_, i64>(0))?;
+        }
+    }
+    Ok(())
+}

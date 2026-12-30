@@ -564,8 +564,10 @@ fn dispatch_read(
 }
 
 fn finish_status(ctx: RouteContext<'_>, output: AnyOutput) -> Result<AnyOutput> {
+    let (cx, admission) = (ctx.cx, &ctx.caller.admission);
     let open = |scope| ctx.reader.snapshot(scope);
-    super::status::finish(ctx.cx, open, output, &ctx.caller.admission)
+    let output = super::status::summarize(cx, open, output, admission)?;
+    super::status::finish(cx, output, admission)
 }
 
 fn merge_live_observation(

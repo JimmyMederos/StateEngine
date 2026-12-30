@@ -351,9 +351,15 @@ pub(super) fn dispatch(
         ask_daemon,
         execute::finish_read(result, snapshot.close().map_err(|e| store_error(&e))),
     )?;
+    let output = super::session_observation::finish(prepared, &cx.home).and_then(|output| {
+        let open = |scope| reads.snapshot(scope);
+        super::status::summarize(cx, open, output, &caller.admission)
+    });
+    // Every store read is done: close the database before waiting for the host,
+    // which may be stopping, or being replaced by a restore.
     let mut output = local_read(
         ask_daemon,
-        super::session_observation::finish(prepared, &cx.home),
+        execute::finish_read(output, reads.close().map_err(|e| store_error(&e))),
     )?;
     // None means nothing was asked, so there is nothing to merge and no
     // invented error: a read that never needs the host behaves exactly as it
@@ -373,11 +379,9 @@ pub(super) fn dispatch(
     .flatten();
     super::status::host_peers(&mut output, observed.as_ref(), &caller.admission);
     output = merge_daemon_observation(output, op, observed, ask_daemon)?;
-    let result =
-        super::status::finish(cx, |scope| reads.snapshot(scope), output, &caller.admission);
     local_read(
         ask_daemon,
-        execute::finish_read(result, reads.close().map_err(|e| store_error(&e))),
+        super::status::finish(cx, output, &caller.admission),
     )
 }
 

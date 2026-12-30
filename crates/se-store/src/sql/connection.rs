@@ -13,6 +13,9 @@ pub const MIN_SCHEMA: u32 = 1;
 /// once it reaches this size, so the trim after a restart frees only
 /// the overshoot and the file stays clear of the 64 MiB backup and cutoff limit.
 pub const WAL_KEEP_BYTES: u64 = 48 * 1024 * 1024;
+/// Compiled statements a connection keeps; never rows. It exceeds every cached
+/// call site in this crate, so one listing never evicts its own statements.
+pub const CACHED_STATEMENTS: usize = 64;
 /// The writer owns explicit checkpoints. SQLite's implicit last-close
 /// checkpoint can otherwise unlink sidecars using a displaced pathname.
 pub(crate) fn explicit_checkpoints(db: &Connection) -> StoreResult<()> {
@@ -126,9 +129,7 @@ pub fn configure(
             return Err(invalid("busy timeout exceeds 5000ms"));
         }
         c.busy_timeout(timeout).map_err(sql)?;
-        // A bounded cache of compiled SQL, never of results. One status compiles
-        // about 24 distinct decoder and per-agent statements, so none is evicted.
-        c.set_prepared_statement_cache_capacity(32);
+        c.set_prepared_statement_cache_capacity(CACHED_STATEMENTS);
         c.execute_batch("PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; PRAGMA mmap_size=0; PRAGMA temp_store=FILE; PRAGMA cache_size=-512;").map_err(sql)?;
         if writable {
             let journal: String = c
